@@ -613,10 +613,14 @@ int main(int argc, char** argv) {
 
     Check(lua.DoString(R"(
         assert(e:var('unassigned_parameter') == '0')
+        assert(e:var('g.win32x64') == '0')
+        assert(e:var('st.varistack.max') + 1 == 1)
+        assert(e:var('f.unassigned_flag') == '0')
+        assert(e:var('s.clickskip') == '0')
         assert(e:var('t.unassigned_parameter') == '')
         e:tag{'var',name='unassigned_parameter',data=''}
         assert(e:var('unassigned_parameter') == '')
-    )", "unassigned tag parameter"), "bare parameter defaults distinguish unset from explicit empty values");
+    )", "unassigned tag parameter"), "bare and persistent bank defaults distinguish unset from explicit empty values");
 
     artc::Compositor compositor;
     compositor.SetProps("500.1", {{"w", "100"}, {"h", "100"}});

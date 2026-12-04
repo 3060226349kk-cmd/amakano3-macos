@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <regex>
+#include <set>
 #include <sstream>
 #if defined(ARTC_HAS_GLES)
 #include "render/gles2_headers.h"
@@ -93,6 +95,23 @@ void Uniform(uint32_t p,const char* name,float value) {glUniform1f(glGetUniformL
 uint32_t LayerShaders::Compile(const std::string& source,bool wrap) {
     // Artemis PC effects are an HLSL subset; adapt them to GLSL first.
     std::string fragment=LooksLikeHlsl(source)?TranslateHlslToGlsl(source):source;
+    {
+        static const std::regex vec4_decl(R"(\bvec4\s+([A-Za-z_]\w*)\b)");
+        std::set<std::string> vec4_names;
+        for(std::sregex_iterator it(fragment.begin(),fragment.end(),vec4_decl),end;it!=end;++it)
+            vec4_names.insert((*it)[1].str());
+        for(const auto& name:vec4_names) {
+            const std::regex assign_re("\\b"+name+R"(\s*=\s*([+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?f?)\s*;)");
+            fragment=std::regex_replace(fragment,assign_re,name+" = vec4($1);");
+        }
+    }
+    size_t header_end=0;
+    if(fragment.rfind("#version",0)==0){header_end=fragment.find('\n');if(header_end==std::string::npos)return 0;++header_end;}
+#if !defined(ARTC_USE_DESKTOP_GL)
+    if(fragment.find("precision ")==std::string::npos) {
+        fragment.insert(header_end,"precision highp float;\n");
+    }
+#endif
     if(wrap) {
         // Keep an optional #version as the first directive. Game shaders produce
         // straight RGBA; the wrapper applies group opacity exactly once and
@@ -136,7 +155,7 @@ void LayerShaders::ReleaseGl() {
 }
 bool LayerShaders::Allocate(Group& g,int w,int h) {
     if(g.width==w && g.height==h && g.raw.fbo)return true;
-    if(w<=0||h<=0||uint64_t(w)*h>16*1024*1024)return false;
+    if(w<=0||h<=0||uint64_t(w)*h>128ULL*1024*1024)return false;
     for(auto* s:{&g.raw,&g.fore,&g.back,&g.capture}) {
         if(!s->texture)glGenTextures(1,&s->texture);if(!s->fbo)glGenFramebuffers(1,&s->fbo);
         glBindTexture(GL_TEXTURE_2D,s->texture);

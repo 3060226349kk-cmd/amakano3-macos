@@ -41,6 +41,36 @@ float4 ps(float2 uv : TEXCOORD0) : COLOR
     Check(Has(glsl, "gl_FragColor ="), "return -> gl_FragColor");
 }
 
+void TestD3d9Fx() {
+    const std::string fx = R"(
+texture textureBack;
+texture textureFore;
+texture textureMask;
+sampler samplerFore = sampler_state { texture = <textureFore>; };
+sampler samplerMask = sampler_state { texture = <textureMask>; };
+float alpha;
+float weights[8];
+void vs(float4 p : POSITION, out float4 rp : POSITION) { rp = p; }
+void ps(float2 texCoord0 : TEXCOORD0, float2 texCoord1 : TEXCOORD1, out float4 result : COLOR0)
+{
+    float4 fore = tex2D(samplerFore, texCoord1);
+    float4 mask = tex2D(samplerMask, texCoord1);
+    fore = 0.0;
+    fore += tex2D(samplerFore, texCoord1) * weights[0];
+    fore.a *= mask.a * alpha;
+    result = fore;
+}
+technique technique0 { pass p0 { VertexShader = compile vs_2_0 vs(); PixelShader = compile ps_3_0 ps(); } }
+)";
+    Check(artc::LooksLikeHlsl(fx), "detects D3D9 FX HLSL");
+    const std::string glsl = artc::TranslateHlslToGlsl(fx);
+    Check(!Has(glsl, "sampler_state") && !Has(glsl, "technique"), "strips FX blocks");
+    Check(Has(glsl, "uniform sampler2D textureFore;"), "texture -> uniform sampler2D");
+    Check(Has(glsl, "uniform float alpha;") && Has(glsl, "uniform float weights[8];"), "promotes bare uniforms");
+    Check(Has(glsl, "fore = vec4(0.0);"), "expands scalar-to-vec4 assignment");
+    Check(Has(glsl, "gl_FragColor = result;"), "assigns out COLOR0 to gl_FragColor");
+}
+
 void TestNonHlslUntouched() {
     const std::string glsl = "precision highp float;\nvoid main(){gl_FragColor=vec4(1.0);}";
     Check(!artc::LooksLikeHlsl(glsl), "GLSL not detected as HLSL");
@@ -50,6 +80,7 @@ void TestNonHlslUntouched() {
 
 int main() {
     TestTranslate();
+    TestD3d9Fx();
     TestNonHlslUntouched();
     if (g_failures == 0) std::cout << "hlsl_glsl_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;

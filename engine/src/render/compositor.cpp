@@ -1128,7 +1128,8 @@ void Compositor::DumpRects() {
 #if defined(ARTC_HAS_GLES)
 
 namespace {
-const char *kVs = R"(attribute vec2 a_pos;
+const char *kVs = R"(precision highp float;
+attribute vec2 a_pos;
 attribute vec2 a_uv;
 attribute float a_opacity;
 uniform vec2 u_screen;
@@ -1144,7 +1145,7 @@ void main() {
     v_opacity = a_opacity;
 })";
 
-const char *kFs = R"(precision mediump float;
+const char *kFs = R"(precision highp float;
 varying vec2 v_uv;
 varying float v_opacity;
 uniform sampler2D u_tex;
@@ -1157,7 +1158,7 @@ void main() {
 // KrKr2-Next: [trans] overlay — the previous frame fades out over the new
 // layer state. Plain fade uses u_t; rule transitions threshold the rule
 // image (dark pixels change first) with a `vague` soft edge.
-const char *kTransFs = R"(precision mediump float;
+const char *kTransFs = R"(precision highp float;
 varying vec2 v_uv;
 uniform sampler2D u_tex;
 uniform sampler2D u_rule;
@@ -1316,10 +1317,31 @@ void Compositor::DrawTransitionOverlay() {
 }
 
 uint32_t Compositor::CreateTexture(const uint8_t *pixels, int w, int h) {
+    GLint max_tex = 16384;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex);
+    if (max_tex < 2048) max_tex = 2048;
+    std::vector<uint8_t> scaled;
+    int upload_w = w, upload_h = h;
+    const uint8_t *upload_ptr = pixels;
+    if (pixels && (w > max_tex || h > max_tex)) {
+        const double k = std::min(double(max_tex) / w, double(max_tex) / h);
+        upload_w = std::max(1, int(std::floor(w * k)));
+        upload_h = std::max(1, int(std::floor(h * k)));
+        scaled.resize(static_cast<size_t>(upload_w) * upload_h * 4);
+        for (int y = 0; y < upload_h; ++y) {
+            const int sy = std::min(w > 0 ? int(int64_t(y) * h / upload_h) : 0, h - 1);
+            for (int x = 0; x < upload_w; ++x) {
+                const int sx = std::min(int(int64_t(x) * w / upload_w), w - 1);
+                std::memcpy(&scaled[(static_cast<size_t>(y) * upload_w + x) * 4],
+                            &pixels[(static_cast<size_t>(sy) * w + sx) * 4], 4);
+            }
+        }
+        upload_ptr = scaled.data();
+    }
     uint32_t tex;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, upload_w, upload_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, upload_ptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1421,9 +1443,9 @@ void Compositor::LoadMask(const std::string& file) {
     auto& mask=masks_[file];std::vector<uint8_t> bytes;
     for(const char* ext:{"",".png",".jpg",".jpeg"})if(packs_->Read(file+ext,bytes))break;
     int w=0,h=0,channels=0;
-    if(bytes.empty() || bytes.size()>64*1024*1024 ||
+    if(bytes.empty() || bytes.size()>128*1024*1024 ||
        !stbi_info_from_memory(bytes.data(),int(bytes.size()),&w,&h,&channels) ||
-       w<1 || h<1 || w>8192 || h>8192 || uint64_t(w)*h>16777216) {
+       w<1 || h<1 || w>16384 || h>16384 || uint64_t(w)*h>134217728ULL) {
         Log(kLogWarn,"intermediate mask unavailable: "+file);return;
     }
     auto* pixels=stbi_load_from_memory(bytes.data(),int(bytes.size()),&w,&h,&channels,4);
@@ -1458,7 +1480,7 @@ bool Compositor::LoadFont(const std::string &file) {
 }
 
 bool Compositor::SetPixels(const std::string& id, const uint8_t* rgba, int width, int height) {
-    if(!rgba || width<=0 || height<=0 || width>8192 || height>8192) return false;
+    if(!rgba || width<=0 || height<=0 || width>16384 || height>16384) return false;
     SetProps(id,{});
     for(auto& l:layers_) if(l.id==id) {
         if(!l.texture || l.w==l.tex_w) l.w=width;
@@ -1699,7 +1721,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     for (int w : line_w) tex_w = w > tex_w ? w : tex_w;
     if (wrapWidth > 0) tex_w = std::max(tex_w, static_cast<int>(std::ceil(wrapWidth)));
     tex_w += outline * 2;
-    if (tex_w <= 0 || tex_w > 4096) {
+    if (tex_w <= 0 || tex_w > 16384) {
         Log(kLogWarn, "SetText: degenerate width " + std::to_string(tex_w));
         return false;
     }
@@ -1713,7 +1735,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
         bottom = std::max(bottom, baseline + ly[k] * line_h + y1 + outline);
     }
     const int tex_h = bottom;
-    if (tex_h <= 0 || tex_h > 4096) return false;
+    if (tex_h <= 0 || tex_h > 16384) return false;
 
     // [glyph homing=1] — where the next character would go: the end of the
     // final line, including that line's alignment shift (matching the glyph

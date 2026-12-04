@@ -280,8 +280,8 @@ bool EmoteModel::Image(const std::string& source,const std::string& icon,EmoteIm
         const bool atlas=shared.type==PsbValue::Object;
         const auto& size_src=atlas?shared:image;
         const double tex_w=Number(size_src.At("width")),tex_h=Number(size_src.At("height"));
-        if(tex_w<1 || tex_h<1 || tex_w>8192 || tex_h>8192 ||
-           tex_w!=std::floor(tex_w) || tex_h!=std::floor(tex_h) || tex_w*tex_h>16777216)
+        if(tex_w<1 || tex_h<1 || tex_w>16384 || tex_h>16384 ||
+           tex_w!=std::floor(tex_w) || tex_h!=std::floor(tex_h) || tex_w*tex_h>268435456)
             throw std::runtime_error("invalid E-mote texture size");
         double left=0,top=0,crop_w=tex_w,crop_h=tex_h;
         if(atlas) {

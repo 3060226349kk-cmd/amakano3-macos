@@ -20,7 +20,7 @@ struct EmoteImage {
 // source larger than the limit is simply not retained) and is scratch, never
 // counted in or mixed with the images a caller retains. One cache serves one
 // model whose document is not reloaded meanwhile. Not thread-safe.
-constexpr size_t kEmoteAtlasCacheBytes=128*1024*1024;
+constexpr size_t kEmoteAtlasCacheBytes=512*1024*1024;
 class EmoteAtlasCache {
 public:
     explicit EmoteAtlasCache(size_t limit=kEmoteAtlasCacheBytes):limit_(limit) {}

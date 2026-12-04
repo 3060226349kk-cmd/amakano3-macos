@@ -840,9 +840,15 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
     sysvals_["status.controlskip"] = "0";
     sysvals_["status.alreadyread"] = "0";
     sysvals_["status.avoid"] = "0";
+    sysvals_["clickskip"] = "0";
+    sysvals_["automodewait"] = "0";
+    sysvals_["bgmvol"] = "1000";
+    sysvals_["sevol"] = "1000";
+    sysvals_["videovol"] = "1000";
+    sysvals_["windowstouch"] = "0";
     if (osName == "windows") {
-        sysvals_["windowsversion"] = "6.2";
-        sysvals_["windowsfeaturelevel"] = "10.0";
+        sysvals_["windowsversion"] = "10.0";
+        sysvals_["windowsfeaturelevel"] = "45056";
     }
     vars_["t.os"] = osName;
     vars_["t.w"] = std::to_string(screenWidth);
@@ -897,6 +903,9 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
         // getfgfilepos → "pos,x,y[,w,h,frames,com]").
         {"unbindSurface", l_noop},
         {"loadPngComments", l_loadPngComments},
+        {"convertEncoding", l_convertEncoding},
+        {"restoreFontCache", l_noop},
+        {"initNis", l_noop},
         {"createEmoteLayer", l_createEmoteLayer},
         {"getEmoteLayer", l_getEmoteLayer},
         {"getEmoteVersion", l_getEmoteVersion},
@@ -1018,11 +1027,17 @@ int LuaEngine::l_var(lua_State *L) {
         auto sit = self->sysvals_.find(key);
         Log(kLogDebug, std::string("e:var('") + name + "') -> sys " +
                            (sit == self->sysvals_.end() ? "(miss)" : sit->second));
-        // Unassigned bare tag parameters use the numeric sentinel expected
-        // by legacy parameter fallbacks. Named variable banks retain their
-        // empty-string default, and an explicitly stored empty value wins.
-        const char* missing = key.find('.') == std::string::npos &&
-                              std::string(name).rfind("s.", 0) != 0 ? "0" : "";
+        // Unassigned bare tag parameters and persistent/stack banks (g.*, st.*,
+        // f.*) return "0" in native Artemis (e.g. init.lua `e:var("g.win32x64")
+        // == "0"`, fileio.lua `fload_pluto` `p ~= "0"`, varstack.lua
+        // `e:var("st.varistack.max") + 1`). Temporary/system/save scratch keys
+        // (t.*, s.*, save.*) retain empty-string default, and an explicitly
+        // stored empty value in vars_ always wins.
+        const std::string full(name);
+        const bool empty_default = full.rfind("s.", 0) == 0 ||
+                                   full.rfind("t.", 0) == 0 ||
+                                   full.rfind("save.", 0) == 0;
+        const char* missing = empty_default ? "" : "0";
         lua_pushstring(L, sit == self->sysvals_.end() ? missing : sit->second.c_str());
     } else {
         lua_pushlstring(L, it->second.data(),it->second.size());
@@ -2090,7 +2105,30 @@ void LuaEngine::LoadSystemData() {
     VariableBank next;std::vector<uint8_t> bytes;const auto path=SavePath(save_dir_,"system.dat");
     std::string error,source=path;
     if(ReadSaveFile(path,bytes)) {
-        if(!DecodeVariableBank(bytes,false,next)) {Log(kLogError,"save: invalid system bank "+path);return;}
+        if(!DecodeVariableBank(bytes,false,next)) {
+            // An original-engine BOWX system bank: import its variable map so
+            // settings survive the first macOS run, and also merge sibling BOWG
+            // `saveg.dat` (`g.*` globals & save-slot metadata) which official
+            // Artemis stores separately from BOWX `system.dat`.
+            std::map<std::string,std::string> native;
+            if(!DecodeNativeSystem(bytes,native,error)) {
+                Log(kLogError,"save: invalid system bank "+path+": "+error);return;
+            }
+            native.erase("s.savepath");
+            native.erase("s.datapath");
+            next=std::move(native);
+            std::vector<uint8_t> bowg_bytes;
+            const auto bowg_path=SavePath(save_dir_,"saveg.dat");
+            if(ReadSaveFile(bowg_path,bowg_bytes)) {
+                NativeGlobals globals;
+                std::string gerr;
+                if(DecodeNativeGlobals(bowg_bytes,globals,gerr)) {
+                    for(auto& kv:globals.variables) next[kv.first]=std::move(kv.second);
+                    Log(kLogInfo,"save: merged sibling BOWG globals "+bowg_path);
+                }
+            }
+            Log(kLogInfo,"save: imported native BOWX system bank "+path);
+        }
     } else {
         // Existing compatibility banks are authoritative, including cleared
         // slots/settings. Never merge an old BOWG back over newer progress.
@@ -2107,8 +2145,30 @@ void LuaEngine::LoadSystemData() {
     if(!ValidateBankGraphs(L_,next,error)) {Log(kLogError,"save: invalid global graph: "+error);return;}
     const bool repaired=RepairCompatibilitySaveDates(L_,next,save_dir_);
     for(auto& kv:next)vars_[kv.first]=std::move(kv.second);
+    if (sysvals_.count("llp64") && vars_.count("g.win32x64")) {
+        vars_["g.win32x64"] = "win64_" + sysvals_["llp64"];
+    }
     if(repaired) {Log(kLogInfo,"save: recovered empty compatibility-slot dates from file times");SaveSystemData();}
     Log(kLogInfo,"save: restored variables from "+source);
+}
+
+bool LuaEngine::ImportUnlockGallery(const std::vector<uint8_t>& bowg_bytes, std::string& error) {
+    NativeGlobals globals;
+    if (!DecodeNativeGlobals(bowg_bytes, globals, error)) return false;
+    auto it = globals.variables.find("g.script");
+    if (it == globals.variables.end() || it->second.empty()) {
+        error = "saveg.dat missing g.script gallery bank";
+        return false;
+    }
+    VariableBank check_bank;
+    check_bank["g.script"] = it->second;
+    if (!ValidateBankGraphs(L_, check_bank, error)) return false;
+    vars_["g.script"] = it->second;
+    if (!SaveSystemData()) {
+        error = "failed to write system.dat atomically";
+        return false;
+    }
+    return true;
 }
 bool LuaEngine::SaveSnapshot(const std::string& file) {
     const auto path=SavePath(save_dir_,file);
@@ -2497,7 +2557,37 @@ int LuaEngine::l_stub(lua_State *L) {
     return 0;
 }
 
+int LuaEngine::l_convertEncoding(lua_State *L) {
+    if (!lua_istable(L, 2)) {
+        lua_pushstring(L, "");
+        return 1;
+    }
+    lua_getfield(L, 2, "from");
+    const std::string from = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
+    lua_pop(L, 1);
+    lua_getfield(L, 2, "to");
+    const std::string to = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
+    lua_pop(L, 1);
+    lua_getfield(L, 2, "source");
+    size_t src_len = 0;
+    const char *src_ptr = lua_isstring(L, -1) ? lua_tolstring(L, -1, &src_len) : "";
+    const std::string src(src_ptr ? src_ptr : "", src_len);
+    lua_pop(L, 1);
+
+    std::string out = src;
+    if ((from == "utf8" || from == "utf-8" || from == "UTF-8") &&
+        (to == "sjis" || to == "shift_jis" || to == "cp932")) {
+        if (!Utf8ToShiftJis(src, out)) out = src;
+    } else if ((from == "sjis" || from == "shift_jis" || from == "cp932") &&
+               (to == "utf8" || to == "utf-8" || to == "UTF-8")) {
+        if (!ShiftJisToUtf8(src, out)) out = src;
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
 int LuaEngine::l_allkeyoff(lua_State *L) {
+    (void)L;
     Log(kLogInfo, "allkeyoff: input disabled (stub)");
     return 0;
 }

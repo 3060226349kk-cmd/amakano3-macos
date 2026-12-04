@@ -100,6 +100,11 @@ public:
     void PauseClock();
     void ResumeClock();
 
+    // Whitelist-import only global gallery/script unlock bank (`g.script`) from
+    // an official BOWG `saveg.dat`, preserving `g.system` (save slot headers)
+    // and `g.config` (language & user settings), then atomically commit system.dat.
+    bool ImportUnlockGallery(const std::vector<uint8_t> &bowg_bytes, std::string &error);
+
     // The [jump file=… label=…] tag hands control to the native script runner.
     void SetJumpHandler(std::function<void(const std::string &file,
                                            const std::string &label)> cb) {
@@ -365,6 +370,7 @@ private:
     static int l_var(lua_State *L);
     static int l_isFileExists(lua_State *L);
     static int l_loadPngComments(lua_State *L);   // KrKr2-Next addition
+    static int l_convertEncoding(lua_State *L);
     static int l_include(lua_State *L);
     static int l_file(lua_State *L);
     static int l_setMagicPath(lua_State *L);

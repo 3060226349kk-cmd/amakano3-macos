@@ -75,7 +75,7 @@ private:
     // ~170 cells per 1024^2 page at typical 64x80 glyph boxes; six pages
     // keep pathological style diversity bounded while normal dialogue never
     // comes close. Reaching the watermark evicts everything and rebuilds.
-    static constexpr size_t kMaxPages = 6;
+    static constexpr size_t kMaxPages = 12;
 
     std::map<Key, Entry> cache_;
     std::vector<Page> pages_;

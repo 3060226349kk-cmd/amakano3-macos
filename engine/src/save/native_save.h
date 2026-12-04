@@ -25,4 +25,8 @@ bool DecodeNativeSave(const std::vector<uint8_t>& file, NativeSave& out, std::st
 // BOWG uses the same envelope/directory, with read-line sets in field 1 and
 // global variables in field 2. Parsing does not alter the original file.
 bool DecodeNativeGlobals(const std::vector<uint8_t>& file, NativeGlobals& out, std::string& error);
+// BOWX is the original engine's system bank: same envelope and directory as
+// BOWS, with the variable string map in root field 1.
+bool DecodeNativeSystem(const std::vector<uint8_t>& file,
+                        std::map<std::string, std::string>& out, std::string& error);
 }

@@ -112,4 +112,16 @@ bool DecodeNativeGlobals(const std::vector<uint8_t>& file,NativeGlobals& out,std
         lines.End();out=std::move(next);error.clear();return true;
     }catch(const std::exception& e){error=e.what();return false;}
 }
+// BOWX (system bank) carries its variable string map in root field 1; the
+// payload is the same key/value serializer BOWG uses for its variables.
+bool DecodeNativeSystem(const std::vector<uint8_t>& file,
+                        std::map<std::string,std::string>& out,std::string& error) {
+    try {
+        Archive a(file,"BOWX");
+        auto vars=a.Field(0,1,a.directory);
+        std::map<std::string,std::string> next=vars.Strings();
+        vars.End();
+        out=std::move(next);error.clear();return true;
+    }catch(const std::exception& e){error=e.what();return false;}
+}
 }

@@ -1,0 +1,11 @@
+.DS_Store
+stage/
+state/
+build/
+*.cany/
+*.app/
+*.o
+*.a
+*.dylib
+*.icns
+*.zip

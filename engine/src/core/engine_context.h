@@ -94,6 +94,7 @@ public:
 
     int stageW() const { return stage_w_; }
     int stageH() const { return stage_h_; }
+    void SetStageOverride(int w, int h) { stage_override_w_ = w; stage_override_h_ = h; }
     const std::string &saveDir() const { return save_dir_; }
     const std::string &osId() const { return os_id_; }
 
@@ -119,6 +120,8 @@ private:
     std::string save_dir_;
     int stage_w_ = 1280;
     int stage_h_ = 720;
+    int stage_override_w_ = 0;
+    int stage_override_h_ = 0;
 };
 
 } // namespace artc

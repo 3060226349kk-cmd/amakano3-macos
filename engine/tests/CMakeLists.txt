@@ -109,6 +109,10 @@ add_executable(pf8_regressions pf8_regressions.cpp)
 target_link_libraries(pf8_regressions PRIVATE artemis_core)
 add_test(NAME pf8_regressions COMMAND pf8_regressions)
 
+add_executable(xp3_regressions xp3_regressions.cpp)
+target_link_libraries(xp3_regressions PRIVATE artemis_core)
+add_test(NAME xp3_regressions COMMAND xp3_regressions)
+
 add_executable(preprocess_regressions preprocess_regressions.cpp)
 target_link_libraries(preprocess_regressions PRIVATE artemis_core)
 add_test(NAME preprocess_regressions COMMAND preprocess_regressions)

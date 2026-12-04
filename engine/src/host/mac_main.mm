@@ -59,8 +59,12 @@ constexpr int kKeyTap = 1;
 struct ScriptedTap {
     float x = 0, y = 0;
     long long frame = 0;
+    int button = 1;  // 1 = left click, 2 = right click (menu key)
 };
 std::vector<ScriptedTap> g_scripted_taps;
+// Right-click taps open the framework menu on key down; releasing the key in
+// the same tick closes it again, so the release is deferred a few frames.
+std::vector<std::pair<long long, int>> g_pending_key_up;
 long long g_frame_index = 0;
 // Dev-only frame snapshot: --snapshot <out.png>@<frame> writes the composited
 // stage at that frame (full resolution ground truth for local repro).
@@ -364,6 +368,14 @@ struct Engine {
         DrainInput();
         if (ctx && ctx->Started()) {
             ++g_frame_index;
+            for (auto it = g_pending_key_up.begin(); it != g_pending_key_up.end();) {
+                if (it->first == g_frame_index) {
+                    ctx->lua().PushKeyUp(it->second);
+                    it = g_pending_key_up.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             // Dev-only scripted taps (--tap x,y@frame): stage pixels, one-shot.
             for (auto it = g_scripted_taps.begin(); it != g_scripted_taps.end();) {
                 if (it->frame == g_frame_index) {
@@ -374,12 +386,19 @@ struct Engine {
                     // runs (HoverMove only reacts to position changes).
                     ctx->lua().SetMousePoint(1, 1);
                     ctx->lua().SetMousePoint(it->x, it->y);
-                    ctx->lua().PushKeyDown(kKeyTap);
-                    ctx->lua().BeginDrag(it->x, it->y);
-                    ctx->lua().PushKeyUp(kKeyTap);
-                    ctx->lua().EndDrag();
-                    ctx->lua().SetTouchCount(0);
-                    ctx->lua().ClickAt(it->x, it->y);
+                    if (it->button == 2) {
+                        // Same path as -rightMouseDown: the framework opens its
+                        // save/load menu on menu key 2.
+                        ctx->lua().PushKeyDown(2);
+                        g_pending_key_up.push_back({g_frame_index + 3, 2});
+                    } else {
+                        ctx->lua().PushKeyDown(kKeyTap);
+                        ctx->lua().BeginDrag(it->x, it->y);
+                        ctx->lua().PushKeyUp(kKeyTap);
+                        ctx->lua().EndDrag();
+                        ctx->lua().SetTouchCount(0);
+                        ctx->lua().ClickAt(it->x, it->y);
+                    }
                     it = g_scripted_taps.erase(it);
                 } else {
                     ++it;
@@ -554,9 +573,66 @@ int KeyCodeForEvent(NSEvent *event) {
 }
 @end
 
+// A bundle launched without a nib has no menu bar at all: no Quit shortcut and
+// no Edit menu, which makes ⌘V dead in any text field. Build the standard
+// Chinese menu set here so the host behaves like a regular AppKit app.
+static void ArctAddMenuItem(NSMenu *menu, NSString *title, SEL action, NSString *key,
+                            NSEventModifierFlags mods) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:key];
+    if (mods != 0) [item setKeyEquivalentModifierMask:mods];
+    [menu addItem:item];
+}
+
+static void ArctInstallMainMenu(NSString *app_name) {
+    NSMenu *bar = [[NSMenu alloc] initWithTitle:@"MainMenu"];
+    [NSApp setMainMenu:bar];
+
+    NSMenuItem *app_item = [[NSMenuItem alloc] init];
+    [bar addItem:app_item];
+    NSMenu *app_menu = [[NSMenu alloc] initWithTitle:app_name];
+    app_item.submenu = app_menu;
+    ArctAddMenuItem(app_menu, [@"关于 " stringByAppendingString:app_name],
+                    @selector(orderFrontStandardAboutPanel:), @"", 0);
+    [app_menu addItem:[NSMenuItem separatorItem]];
+    ArctAddMenuItem(app_menu, [@"隐藏 " stringByAppendingString:app_name], @selector(hide:),
+                    @"h", NSEventModifierFlagCommand);
+    ArctAddMenuItem(app_menu, @"隐藏其他", @selector(hideOtherApplications:), @"h",
+                    NSEventModifierFlagCommand | NSEventModifierFlagOption);
+    ArctAddMenuItem(app_menu, @"全部显示", @selector(unhideAllApplications:), @"", 0);
+    [app_menu addItem:[NSMenuItem separatorItem]];
+    ArctAddMenuItem(app_menu, [@"退出 " stringByAppendingString:app_name], @selector(terminate:),
+                    @"q", NSEventModifierFlagCommand);
+
+    NSMenuItem *edit_item = [[NSMenuItem alloc] init];
+    [bar addItem:edit_item];
+    NSMenu *edit_menu = [[NSMenu alloc] initWithTitle:@"编辑"];
+    edit_item.submenu = edit_menu;
+    ArctAddMenuItem(edit_menu, @"撤销", @selector(undo:), @"z", NSEventModifierFlagCommand);
+    ArctAddMenuItem(edit_menu, @"重做", @selector(redo:), @"Z", NSEventModifierFlagCommand);
+    [edit_menu addItem:[NSMenuItem separatorItem]];
+    ArctAddMenuItem(edit_menu, @"剪切", @selector(cut:), @"x", NSEventModifierFlagCommand);
+    ArctAddMenuItem(edit_menu, @"拷贝", @selector(copy:), @"c", NSEventModifierFlagCommand);
+    ArctAddMenuItem(edit_menu, @"粘贴", @selector(paste:), @"v", NSEventModifierFlagCommand);
+    ArctAddMenuItem(edit_menu, @"全选", @selector(selectAll:), @"a", NSEventModifierFlagCommand);
+
+    NSMenuItem *window_item = [[NSMenuItem alloc] init];
+    [bar addItem:window_item];
+    NSMenu *window_menu = [[NSMenu alloc] initWithTitle:@"窗口"];
+    window_item.submenu = window_menu;
+    [NSApp setWindowsMenu:window_menu];
+    ArctAddMenuItem(window_menu, @"最小化", @selector(performMiniaturize:), @"m",
+                    NSEventModifierFlagCommand);
+    ArctAddMenuItem(window_menu, @"缩放", @selector(performZoom:), @"", 0);
+    [window_menu addItem:[NSMenuItem separatorItem]];
+    ArctAddMenuItem(window_menu, @"进入全屏", @selector(toggleFullScreen:), @"f",
+                    NSEventModifierFlagCommand | NSEventModifierFlagControl);
+    ArctAddMenuItem(window_menu, @"关闭窗口", @selector(performClose:), @"w",
+                    NSEventModifierFlagCommand);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc < 2 || std::strcmp(argv[1], "--help") == 0) {
+        if (argc >= 2 && std::strcmp(argv[1], "--help") == 0) {
             std::fprintf(stderr,
                          "usage: artemis-mac <game-dir|pack.pfs> [--os windows|android]\n"
                          "  [--save-dir path] [--frames N | --exit-at-frame N]\n"
@@ -565,9 +641,29 @@ int main(int argc, char **argv) {
                          "Bounded runs fail if they exit before N or leave requested snapshots unfinished.\n"
                          "Tap coordinates must be finite and within signed int range.\n"
                          "Snapshots must be new files; use a unique private output directory.\n");
-            return argc < 2 ? 2 : 0;
+            return 0;
         }
-        std::string game_path = argv[1];
+        // Packaged .app launches carry no game argument: fall back to
+        // <bundle>/Contents/Resources/game so a double-click boots the game.
+        auto bundled_game_dir = []() -> std::string {
+            NSString *resources = [[NSBundle mainBundle] resourcePath];
+            if (resources == nil) return {};
+            NSString *game = [resources stringByAppendingPathComponent:@"game"];
+            const char *utf8 = game ? [game fileSystemRepresentation] : nullptr;
+            return utf8 ? std::string(utf8) : std::string();
+        };
+        std::string game_path;
+        int first_option = 1;
+        if (argc >= 2 && argv[1][0] != '-') {
+            game_path = argv[1];
+            first_option = 2;
+        } else {
+            game_path = bundled_game_dir();
+            if (game_path.empty() || !fs::exists(game_path)) {
+                std::fprintf(stderr, "artemis-mac: no game path and no bundled Resources/game\n");
+                return 2;
+            }
+        }
         std::string os = "windows";
         std::string save_dir;
         auto bad = [](const std::string &message) {
@@ -575,9 +671,10 @@ int main(int argc, char **argv) {
             return 2;
         };
         if (game_path.rfind("--", 0) == 0) return bad("expected game path, got option: " + game_path);
-        for (int i = 2; i < argc; ++i) {
+        for (int i = first_option; i < argc; ++i) {
             const std::string option = argv[i];
             if (option != "--os" && option != "--save-dir" && option != "--tap" &&
+                option != "--rtap" &&
                 option != "--snapshot" && option != "--frames" && option != "--exit-at-frame")
                 return bad("unknown option: " + option);
             if (i + 1 >= argc || !*argv[i + 1] || std::strncmp(argv[i + 1], "--", 2) == 0)
@@ -592,15 +689,15 @@ int main(int argc, char **argv) {
             } else if (option == "--frames" || option == "--exit-at-frame") {
                 if (g_exit_at_frame || !ParseFrame(value, g_exit_at_frame))
                     return bad("specify one positive integer frame limit");
-            } else if (option == "--tap") {
+            } else if (option == "--tap" || option == "--rtap") {
                 float x = 0, y = 0;
                 long long frame = 0;
                 const auto comma = value.find(','), at = value.rfind('@');
                 if (comma == std::string::npos || at == std::string::npos || comma >= at ||
                     !ParseCoordinate(value.substr(0, comma), x) ||
                     !ParseCoordinate(value.substr(comma + 1, at - comma - 1), y) ||
-                    !ParseFrame(value.substr(at + 1), frame)) return bad("invalid --tap: " + value);
-                g_scripted_taps.push_back({x, y, frame});
+                    !ParseFrame(value.substr(at + 1), frame)) return bad("invalid " + option + ": " + value);
+                g_scripted_taps.push_back({x, y, frame, option == "--rtap" ? 2 : 1});
             } else if (option == "--snapshot") {
                 long long frame = 0;
                 const auto at = value.rfind('@');
@@ -624,6 +721,25 @@ int main(int argc, char **argv) {
         for (const auto &snapshot : g_snapshot_list)
             if (g_exit_at_frame && snapshot.frame > g_exit_at_frame) return bad("snapshot is after exit frame");
 
+        // Packaged launches keep saves outside the app bundle so moving or
+        // replacing the app never touches user progress. The engine writes
+        // files without creating parents, so create the directory here.
+        if (save_dir.empty() && first_option == 1) {
+            NSString *support = [@"~/Library/Application Support" stringByExpandingTildeInPath];
+            NSString *name = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleName"];
+            if (name.length == 0) name = @"artemis-compat";
+            NSString *dir = [[support stringByAppendingPathComponent:name]
+                stringByAppendingPathComponent:@"savedata"];
+            const char *utf8 = [dir fileSystemRepresentation];
+            if (utf8) save_dir = utf8;
+        }
+        if (!save_dir.empty()) {
+            std::error_code dir_ec;
+            fs::create_directories(save_dir, dir_ec);
+            if (dir_ec) std::fprintf(stderr, "artemis-mac: save dir not writable: %s\n",
+                                     dir_ec.message().c_str());
+        }
+
         auto engine = std::make_unique<Engine>();
         if (!engine->Open(game_path, os, save_dir)) {
             engine->exit_code = 1;
@@ -634,17 +750,36 @@ int main(int argc, char **argv) {
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        NSString *host_name = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+        if (host_name == nil) host_name = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleName"];
+        if (host_name == nil) host_name = @"artemis-compat";
+        ArctInstallMainMenu(host_name);
         ArctAppDelegate *delegate = [[ArctAppDelegate alloc] init];
         [NSApp setDelegate:delegate];
 
-        const NSRect frame = NSMakeRect(0, 0, engine->stage_w, engine->stage_h);
+        // Fit the fixed stage into the usable area of the screen: clamp by both
+        // width and height so small or logically-scaled displays (where the
+        // 1600x900 stage cannot fit) shrink instead of overflowing under the
+        // menu bar, the Dock or the notch bezel.
+        NSRect usable = NSMakeRect(0, 0, 0, 0);
+        if (NSScreen *screen = [NSScreen mainScreen]) usable = [screen visibleFrame];
+        double scale = 1.0;
+        if (usable.size.width > 0 && usable.size.height > 0) {
+            const double title_bar = 28.0;
+            scale = std::min({1.0, usable.size.width / double(engine->stage_w),
+                              (usable.size.height - title_bar) / double(engine->stage_h)});
+            if (!(scale > 0.25)) scale = 0.25;
+        }
+        const NSRect frame = NSMakeRect(0, 0, std::floor(engine->stage_w * scale),
+                                       std::floor(engine->stage_h * scale));
         NSWindow *window = [[NSWindow alloc]
             initWithContentRect:frame
                       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                  NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
                         backing:NSBackingStoreBuffered
                           defer:NO];
-        [window setTitle:@"artemis-compat"];
+        [window setTitle:host_name];
+        [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
         [window setDelegate:delegate];
 
         NSOpenGLPixelFormatAttribute attrs[] = {

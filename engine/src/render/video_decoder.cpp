@@ -61,6 +61,11 @@ struct Track {
         static std::once_flag init;
         std::call_once(init,[]{ av_register_all(); });
 #endif
+        // The game's .ogv streams trip libavformat's per-page ogg warnings
+        // ("Broken file, keyframe not correctly marked.") hundreds of times
+        // per movie, drowning the log; errors still surface.
+        static std::once_flag log_init;
+        std::call_once(log_init,[]{ av_log_set_level(AV_LOG_ERROR); });
         bytes=std::move(data);
         if(!bytes || bytes->empty()) return false;
         auto* buffer=static_cast<uint8_t*>(av_malloc(32768));
@@ -70,7 +75,7 @@ struct Track {
         format=avformat_alloc_context(); if(!format) return false;
         format->pb=io; format->flags|=AVFMT_FLAG_CUSTOM_IO;
         AVDictionary* options=nullptr;
-        av_dict_set(&options,"format_whitelist","mov,ogg,avi,matroska,webm,mpeg,mpegvideo",0);
+        av_dict_set(&options,"format_whitelist","mov,ogg,avi,matroska,webm,mpeg,mpegvideo,asf",0);
         const int opened=avformat_open_input(&format,nullptr,nullptr,&options);
         av_dict_free(&options);
         if(opened<0) return DecodeError("open container",opened);

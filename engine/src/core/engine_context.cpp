@@ -74,8 +74,14 @@ std::string EngineContext::ResolvePack(const std::string &data_dir,
 // Stage size lives in the ANDROID section on every tested title; WINDOWS is
 // the historical fallback.
 int EngineContext::StageInt(const char *key, int fallback) const {
-    int v = ini_.GetInt("ANDROID", key, 0);
-    if (v <= 0) v = ini_.GetInt("WINDOWS", key, 0);
+    // Stage geometry follows the host OS section so a desktop pack keeps its
+    // native design resolution (assets and script coordinates are authored
+    // for it). Packs without the requested section still fall back to the
+    // ANDROID values that every host used to get unconditionally.
+    const char *preferred = (os_id_ == "windows") ? "WINDOWS" : "ANDROID";
+    const char *secondary = (os_id_ == "windows") ? "ANDROID" : "WINDOWS";
+    int v = ini_.GetInt(preferred, key, 0);
+    if (v <= 0) v = ini_.GetInt(secondary, key, 0);
     return v > 0 ? v : fallback;
 }
 
@@ -121,8 +127,8 @@ bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
     audio_ = std::make_unique<Audio>();
     audio_->Init(packs_.get());
     sounds_ = std::make_unique<AudioChannels>(*audio_);
-    stage_w_ = std::max(1, StageInt("WIDTH", 1280));
-    stage_h_ = std::max(1, StageInt("HEIGHT", 720));
+    stage_w_ = stage_override_w_ > 0 ? stage_override_w_ : std::max(1, StageInt("WIDTH", 1280));
+    stage_h_ = stage_override_h_ > 0 ? stage_override_h_ : std::max(1, StageInt("HEIGHT", 720));
     Log(kLogInfo, "engine: pack=" + pack + " os=" + os_id_ + " stage=" +
                       std::to_string(stage_w_) + "x" + std::to_string(stage_h_));
     return true;

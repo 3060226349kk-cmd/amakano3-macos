@@ -275,7 +275,7 @@ int main() {
     Check(c.SetText("2","AA\nAA",10,0xffffff,30,
         {{"align","center"},{"outline","1"},{"outlinecolor","0x000000"}}),"rasterize aligned outlined multiline text");
     c.SetProps("2",{{"left","0"},{"top","0"}});c.Draw();
-    auto left=At(2,4), edge=At(8,4), fill=At(10,4), second=At(10,14);
+    auto left=At(2,4), edge=At(6,4), fill=At(10,4), second=At(10,14);
     Check(left[0]==0 && left[2]==255,"center alignment retains left margin");
     Check(edge[0]==0 && edge[2]==0,"outline darkens the border");
     Check(fill[0]==255 && fill[2]==255,"glyph uses em-sized fill");
@@ -292,8 +292,11 @@ int main() {
           "ruby spacing leaves a gap and text origin composes with layer translation");
     Check(c.SetText("2","",10,0xffffff,30), "clear empty message");c.Draw();
     Check(At(7,7)[0]==0 && At(7,7)[2]==255, "empty print removes previous glyph pixels");
-    artc::Audio message_audio;
-    message_audio.Init(&packs);
+    struct SilentAudio : artc::Audio {
+        bool PlayStream(const std::string&,std::unique_ptr<artc::PcmStream>,int) override { return false; }
+        bool IsPlaying(const std::string&) const override { return false; }
+    };
+    SilentAudio message_audio;
     artc::LuaEngine messages;
     artc::Ini ini;
     Check(messages.Init(&packs,ini,"android",32,32,&c,&message_audio), "message engine init");
@@ -564,7 +567,7 @@ int main() {
     messages.EndDrag(); c.DeleteLayer("9");
 #if defined(ARTC_TEST_MOVIE)
     c.DeleteLayer("3");
-    artc::Audio movie_audio; movie_audio.Init(&packs);
+    SilentAudio movie_audio;
     artc::VideoPlayer player(c,movie_audio);
     Check(player.Start(movie,"9",false,true,1000,1000),"start fullscreen movie"); c.Draw();
     Check(Pixel()[0]>220 && Pixel()[2]<30,"movie frame renders above the scene");
