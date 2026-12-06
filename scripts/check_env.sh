@@ -3,7 +3,7 @@
 set -euo pipefail
 
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
-DEFAULT_GAME_DIR="$HOME/Projects/AMAKANO3"
+DEFAULT_GAME_DIR="$HOME/Projects/Gal/Amakano3/game"
 GAME_DIR="${GAME_DIR:-}"
 if [[ -z "$GAME_DIR" && -d "$DEFAULT_GAME_DIR" ]]; then
   GAME_DIR="$DEFAULT_GAME_DIR"
@@ -68,6 +68,7 @@ for dp, _dns, fns in os.walk(root):
 
 if bad:
     print("ERROR: Unreadable files detected:", bad[:10], file=sys.stderr)
+    print(f'Fix with: sudo chmod -R a+rX "{root}"', file=sys.stderr)
     sys.exit(1)
 print(f"[Stage 0] Verified {count} files in {root} (all R_OK).")
 PY

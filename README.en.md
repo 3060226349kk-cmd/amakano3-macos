@@ -56,12 +56,12 @@ GAME_DIR="/path/to/AMAKANO3" ./build_app.sh
 - The first build downloads and compiles static FFmpeg 7.1.1 and `artemis_core`, taking a few minutes; subsequent runs reuse `stage/`.
 - Flags:
   - `./build_app.sh --rebuild-native`: rebuild `artemis_core` and the AppKit host from scratch
-  - `./build_app.sh --with-tests`: run all 38 synthetic test suites, offscreen ANGLE Metal regressions, and the read-only real-asset audit across every shader, all 132 E-mote `.psb` models, and 4K video tracks in `GAME_DIR`
+  - `./build_app.sh --with-tests`: run all 39 synthetic test suites, offscreen ANGLE Metal regressions, and the read-only real-asset audit across every shader, all 132 E-mote `.psb` models, and 4K video tracks in `GAME_DIR`
 - `GAME_DIR` is used to extract the high-resolution icon from `Amakano3.exe` and, if `全CG存档/amakano3/saveg.dat` is present, bundle a whitelist `saveg.dat`-only archive for one-click full-CG unlock. You can also build without `GAME_DIR` (using a generated fallback icon) and select the game folder on first launch.
 
 ## Running
 
-- On first launch, if `~/Projects/AMAKANO3` is not present, an open panel prompts for the directory containing `Amakano3.pfs` and remembers your choice.
+- On first launch, if `~/Projects/Gal/Amakano3/game` is not present, an open panel prompts for the directory containing `Amakano3.pfs` and remembers your choice.
 - Saves, settings, backups, and logs: `~/Library/Application Support/Amakano3/` (`SaveData/`, `Backups/`, `Logs/engine.log`).
 - Locked to a steady 60 fps by default on >60 Hz ProMotion panels.
 - Shortcuts & menus (Simplified Chinese UI):
@@ -72,9 +72,9 @@ GAME_DIR="/path/to/AMAKANO3" ./build_app.sh
 
 The initial commit imports the files used by the macOS build from `SIRENA-Core/artemis-compat` `f5b0c73` unmodified (omitting upstream screenshots and CI config). Subsequent commits contain this port's work:
 
-- Added `host/`: native AppKit + ANGLE Metal shell (`AmakanoApp.mm`) and offscreen real-asset Metal auditor (`audit_amakano3_assets.cpp`)
-- Added `build_app.sh` and `scripts/`: ANGLE staging, SHA-256 verified static FFmpeg 7.1.1 build, and checkpointed build/verification scripts
-- Extended `engine/`: read-only `.xp3` overlay reader, `.pfs.000`–`.999` volume scanning, `16384` texture & `512 MiB` 4K E-mote atlas support, `highp float` compositor shaders, D3D9 FX / scalar-to-vector shader translation, native Artemis unassigned-variable (`"0"`) semantics, and `ImportUnlockGallery`
+- Added `host/`: native AppKit + ANGLE Metal shell (`AmakanoApp.mm`) and offscreen real-asset Metal auditor (`audit_amakano3_assets.cpp`), including offscreen Metal pbuffer QA mode, background/focus/modal suspend guards, bidirectional in-game fullscreen/minimize sync, graceful `SIGTERM`/`⌘Q` save flush, and UTF-8 half-width-safe name truncation
+- Added `build_app.sh` and `scripts/`: ANGLE staging, SHA-256 verified static FFmpeg 7.1.1 build, engine source-tree SHA freshness checks, and checkpointed build/verification scripts
+- Extended `engine/`: read-only `.xp3` overlay reader, `.pfs.000`–`.999` volume scanning, `16384` texture & `512 MiB` 4K E-mote atlas support, render-only 1080p FBO scaling (keeping logical stage at 3840×2160), `highp float` compositor shaders, D3D9 FX / scalar-to-vector shader translation, sandboxed `[file command="delete"]`, 0-byte Theora repeat-frame handling + `_m.ogv` alpha-mask video compositing, RFT3 gaiji bitmap font support, `AsbRunner::Jump` wait-state cleanup, alpha `clickablethreshold` hit-testing, atomic saves, CoreAudio wake recovery, native Artemis unassigned-variable (`"0"`) semantics, and `ImportUnlockGallery`
 
 Inspect all changes with: `git diff $(git rev-list --max-parents=0 HEAD) HEAD`
 

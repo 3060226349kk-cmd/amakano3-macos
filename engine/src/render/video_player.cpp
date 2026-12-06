@@ -8,9 +8,16 @@ VideoPlayer::VideoPlayer(Compositor& compositor, Audio& audio) : compositor_(com
 VideoPlayer::~VideoPlayer() { Stop(); }
 
 bool VideoPlayer::Start(VideoDecoder::Bytes bytes, const std::string& layer, bool loop,
-                        bool fullscreen, int volume, double now_ms) {
+                        bool fullscreen, int volume, double now_ms,
+                        VideoDecoder::Bytes mask_bytes) {
     Stop();
     if(!decoder_.Open(std::move(bytes)) || !decoder_.Next(next_)) return false;
+    has_mask_ = false;
+    mask_valid_ = false;
+    if (mask_bytes && !mask_bytes->empty() && mask_decoder_.Open(std::move(mask_bytes))) {
+        mask_valid_ = mask_decoder_.Next(mask_next_);
+        has_mask_ = mask_valid_;
+    }
     layer_=layer; audio_key_="movie:"+layer;
     loop_=loop; fullscreen_=fullscreen; started_ms_=now_ms; cycle_ms_=elapsed_ms_=0;
     next_valid_=active_=true;
@@ -28,7 +35,17 @@ bool VideoPlayer::Start(VideoDecoder::Bytes bytes, const std::string& layer, boo
 
 void VideoPlayer::Present(const VideoDecoder::Frame& frame) {
     const std::string id=fullscreen_ ? layer_+".1" : layer_;
-    compositor_.SetPixels(id,frame.rgba.data(),frame.width,frame.height);
+    const uint8_t* pixels = frame.rgba.data();
+    if (has_mask_ && mask_valid_ &&
+        mask_next_.width == frame.width && mask_next_.height == frame.height &&
+        mask_next_.rgba.size() == frame.rgba.size()) {
+        masked_rgba_ = frame.rgba;
+        const size_t n = static_cast<size_t>(frame.width) * frame.height;
+        for (size_t i = 0; i < n; ++i)
+            masked_rgba_[i * 4 + 3] = mask_next_.rgba[i * 4];
+        pixels = masked_rgba_.data();
+    }
+    compositor_.SetPixels(id,pixels,frame.width,frame.height);
     if(fullscreen_) {
         const float scale=std::min(float(compositor_.StageWidth())/frame.width,
                                   float(compositor_.StageHeight())/frame.height);
@@ -56,9 +73,11 @@ void VideoPlayer::Update(double now_ms) {
         Present(next_);
         end_ms_=std::max(end_ms_,cycle_ms_+next_.pts_ms+next_.duration_ms);
         next_valid_=decoder_.Next(next_);
+        if (has_mask_ && mask_valid_) mask_valid_ = mask_decoder_.Next(mask_next_);
     }
     if(!next_valid_ && elapsed>=end_ms_) {
         if(loop_ && decoder_.Rewind() && decoder_.Next(next_)) {
+            if (has_mask_) mask_valid_ = mask_decoder_.Rewind() && mask_decoder_.Next(mask_next_);
             cycle_ms_=end_ms_;
             next_valid_=true;
             end_ms_=cycle_ms_+std::max(decoder_.DurationMs(),next_.pts_ms+next_.duration_ms);
@@ -69,6 +88,8 @@ void VideoPlayer::Update(double now_ms) {
 void VideoPlayer::Stop() {
     if(!active_) return;
     active_=false;
+    has_mask_=false;
+    mask_valid_=false;
     audio_.Stop(audio_key_);
     compositor_.DeleteLayer(layer_);
 }

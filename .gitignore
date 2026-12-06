@@ -2,6 +2,8 @@
 stage/
 state/
 build/
+backups/
+artifacts/
 *.cany/
 *.app/
 *.o
@@ -9,3 +11,5 @@ build/
 *.dylib
 *.icns
 *.zip
+scripts/qa_offscreen_ae.py
+engine/third_party/lua-5.1.5/doc/

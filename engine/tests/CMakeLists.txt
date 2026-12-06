@@ -113,6 +113,10 @@ add_executable(xp3_regressions xp3_regressions.cpp)
 target_link_libraries(xp3_regressions PRIVATE artemis_core)
 add_test(NAME xp3_regressions COMMAND xp3_regressions)
 
+add_executable(rft_and_message_regressions rft_and_message_regressions.cpp)
+target_link_libraries(rft_and_message_regressions PRIVATE artemis_core)
+add_test(NAME rft_and_message_regressions COMMAND rft_and_message_regressions)
+
 add_executable(preprocess_regressions preprocess_regressions.cpp)
 target_link_libraries(preprocess_regressions PRIVATE artemis_core)
 add_test(NAME preprocess_regressions COMMAND preprocess_regressions)

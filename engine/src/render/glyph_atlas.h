@@ -30,18 +30,24 @@ public:
         int outline = 0;           // outline radius in pixels
         uint32_t color = 0;        // fill 0xRRGGBB
         uint32_t outline_color = 0;
+        uint32_t face_id = 0;      // 0 = primary TTF, >= 1 = RFT / inline face
+        int shadow = 0;            // drop-shadow pixel offset
+        uint32_t shadow_color = 0; // shadow 0xRRGGBB
         bool operator<(const Key &o) const {
+            if (face_id != o.face_id) return face_id < o.face_id;
             if (glyph != o.glyph) return glyph < o.glyph;
             if (scale != o.scale) return scale < o.scale;
             if (outline != o.outline) return outline < o.outline;
             if (color != o.color) return color < o.color;
-            return outline_color < o.outline_color;
+            if (outline_color != o.outline_color) return outline_color < o.outline_color;
+            if (shadow != o.shadow) return shadow < o.shadow;
+            return shadow_color < o.shadow_color;
         }
     };
     struct Entry {
         size_t page = 0;           // index into Pages()
         float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
-        int w = 0, h = 0;          // cell size incl. outline padding
+        int w = 0, h = 0;          // cell size incl. outline + shadow padding
         int xoff = 0, yoff = 0;    // stbtt glyph offset within the cell
     };
     struct Page {
@@ -56,6 +62,11 @@ public:
     // degenerate-width failure). A watermark eviction may have rebuilt the
     // cache first — the caller must re-resolve when WasReset() reports it.
     const Entry *Lookup(const stbtt_fontinfo *info, const Key &key);
+    // Pack a pre-rasterized bitmap glyph (e.g. RFT3 gaiji PNG). When is_rgba is
+    // false, bitmap holds gw*gh 8-bit coverage values tinted/outlined with key;
+    // when is_rgba is true, bitmap holds gw*gh*4 RGBA pixels copied directly.
+    const Entry *LookupBitmap(const Key &key, const uint8_t *bitmap,
+                              int gw, int gh, int xoff, int yoff, bool is_rgba);
 
     const std::vector<Page> &Pages() const { return pages_; }
     // True when the last Lookup triggered the page-watermark eviction.

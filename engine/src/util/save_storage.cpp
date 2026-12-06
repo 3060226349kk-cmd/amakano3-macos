@@ -22,13 +22,18 @@ std::string SavePath(const std::string& directory,const std::string& file) {
 }
 bool ReadSaveFile(const std::string& path,std::vector<uint8_t>& out) {
     std::ifstream in(path,std::ios::binary|std::ios::ate);
-    if(!in || in.tellg()<0 || in.tellg()>max_bytes)return false;
-    std::vector<uint8_t> next(static_cast<size_t>(in.tellg()));in.seekg(0);
+    const auto sz=in.tellg();
+    if(!in || sz<0 || static_cast<uint64_t>(sz)>max_bytes)return false;
+    std::vector<uint8_t> next(static_cast<size_t>(sz));in.seekg(0);
     if(!next.empty() && !in.read(reinterpret_cast<char*>(next.data()),next.size()))return false;
     out=std::move(next);return true;
 }
 bool WriteSaveFile(const std::string& path,const std::vector<uint8_t>& bytes) {
     if(path.empty() || bytes.size()>max_bytes)return false;
+    if(const auto parent=std::filesystem::path(path).parent_path();!parent.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(parent,ec);
+    }
     static std::atomic<uint64_t> serial{0};
     const auto tmp=path+".tmp."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+
         "."+std::to_string(++serial);

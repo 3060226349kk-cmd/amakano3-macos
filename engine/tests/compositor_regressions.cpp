@@ -1632,6 +1632,227 @@ int main() {
         }
         scene.ReleaseGl();
     }
+    // Nested intermediate_render groups + back-to-back Draw() calls (flip +
+    // present in one command buffer) must keep full-stage geometry intact
+    // under ANGLE Metal instead of collapsing into the bottom-right quadrant.
+    {
+        artc::Compositor nested;
+        nested.Init(32, 32);
+        glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+        glViewport(0, 0, 32, 32);
+        nested.SetProps("500", {{"intermediate_render", "2"}, {"clip", "0,0,32,32"}});
+        const uint8_t quad_bg[] = {
+            240, 20, 20, 255,   20, 240, 20, 255,
+            20, 20, 240, 255,   240, 240, 20, 255,
+        };
+        Check(nested.SetPixels("500.a.bg", quad_bg, 2, 2), "nested background");
+        nested.SetProps("500.a.bg", {{"w", "32"}, {"h", "32"}});
+        const uint8_t btn_px[] = {255, 255, 255, 255};
+        for (int b = 1; b <= 7; ++b) {
+            const std::string grp = "500.z.bt.0" + std::to_string(b);
+            nested.SetProps(grp, {{"intermediate_render", "1"}});
+            Check(nested.SetPixels(grp + ".a", btn_px, 1, 1), "nested button layer");
+            nested.SetProps(grp + ".a", {
+                {"left", "4"}, {"top", std::to_string(b * 3)}, {"w", "6"}, {"h", "2"}
+            });
+        }
+        for (int iter = 0; iter < 40; ++iter) {
+            const int active = (iter % 7) + 1;
+            for (int b = 1; b <= 7; ++b) {
+                const std::string id = "500.z.bt.0" + std::to_string(b) + ".a";
+                nested.SetProps(id, {{"alpha", b == active ? "255" : "180"}});
+            }
+            // Paired Draw() calls without intervening glReadPixels mirror
+            // Lua flip() immediately followed by host present.
+            nested.Draw();
+            nested.Draw();
+            const auto tl = At(1, 1), tr = At(30, 1), bl = At(1, 30), br = At(30, 30);
+            Check(tl[0] > 180 && tr[1] > 180 && bl[2] > 180 && br[0] > 180 && br[1] > 180,
+                  "nested intermediate_render double-Draw must preserve full-stage geometry");
+        }
+        nested.ReleaseGl();
+    }
+    // P0.1 / P0.3 / P0.4 / P1.6 / P1.8 regressions:
+    //  - Same-frame DeleteLayer + recreate purges active tweens/anime (no zombie pan)
+    //  - Solid-color lyc draws, clips, hit-tests, and round-trips through CaptureScene
+    //  - 3-arg CaptureScene skips managed ephemeral subtrees while 2-arg stays strict
+    //  - GLES glyph-only text layers participate in ContainsPoint/HitLayer
+    //  - Tween delete=1, loop+yoyo, x/left alias replacement, DeleteTweens safety
+    {
+        artc::Compositor fx;
+        fx.SetPackManager(&packs);
+        fx.Init(32, 32);
+        glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+        glViewport(0, 0, 32, 32);
+
+        // P0.1: DeleteLayer must purge tweens and anime before a same-frame recreate.
+        const std::string cg = "1.0.1.2.3.bx.by.bs.0.bg.0.t.1.2.3.y.x.p.m";
+        Check(fx.LoadImage(cg, "small.tga"), "load pan CG");
+        fx.AddTween(cg, {{"param", "left"}, {"from", "-780"}, {"to", "-1320"}, {"time", "20000"}}, 0);
+        fx.AddTween(cg, {{"param", "top"}, {"from", "780"}, {"to", "680"}, {"time", "20000"}}, 0);
+        fx.SetAnimeFrame(cg, "init", "small.tga", 0, -1, {{"left", "5"}}, 0);
+        fx.SetAnimeFrame(cg, "add", "small.tga", 100, -1, {{"left", "9"}}, 0);
+        fx.SetAnimeFrame(cg, "end", "", 200, -1, {}, 0);
+        fx.Update(6000);
+        fx.DeleteLayer("1.0.1.2.3.bx.by.bs.0.bg");
+        Check(fx.LoadImage(cg, "small.tga"), "same-frame recreate CG");
+        fx.Update(6100);
+        const auto recreated = fx.GetLayerInfo(cg);
+        Check(recreated.found && recreated.left == 0.0f && recreated.top == 0.0f,
+              "same-frame DeleteLayer+recreate must not inherit zombie tweens or anime");
+        fx.DeleteLayer("1.0.1.2.3.bx.by.bs.0.bg");
+
+        // P0.4: Solid-color layer rendering, clipping, hit-testing, and checkpoint round-trip.
+        Check(fx.LoadSolidColor("solid", 0xFF10E020u, 32, 32), "create solid color layer");
+        fx.Draw();
+        const auto sp = At(16, 16);
+        Check(sp[0] == 16 && sp[1] == 224 && sp[2] == 32 && sp[3] == 255,
+              "solid-color layer renders exact ARGB pixels");
+        fx.SetProps("solid", {{"clip", "4,4,10,8"}});
+        const auto sinfo = fx.GetLayerInfo("solid");
+        Check(sinfo.found && sinfo.width == 10.0f && sinfo.height == 8.0f,
+              "solid-color layer honors clip dimensions");
+        Check(fx.HitLayer(5, 5) == "solid" && fx.HitLayer(15, 5).empty(),
+              "solid-color layer hit-tests within clipped bounds");
+        std::vector<artc::SavedCommand> cmds;
+        std::string err;
+        Check(fx.CaptureScene(cmds, err), "capture solid-color scene");
+        fx.DeleteLayer("solid");
+        Check(fx.RestoreScene(cmds, err), "restore solid-color scene");
+        fx.Draw();
+        const auto sp2 = At(5, 5);
+        Check(sp2[0] == 16 && sp2[1] == 224 && sp2[2] == 32,
+              "restored solid-color layer renders identically");
+
+        // P0.3: Ephemeral root filtering in 3-arg CaptureScene preserves strict 2-arg behavior.
+        Check(fx.LoadImage("emote.root.part", "small.tga"), "install mock emote part");
+        fx.SetLayerMesh("emote.root.part", {0,0,0,0, 1,0,1,0, 0,1,0,1});
+        Check(!fx.CaptureScene(cmds, err), "2-arg CaptureScene still rejects raw mesh layer");
+        Check(fx.CaptureScene(cmds, err, {"emote.root"}),
+              "3-arg CaptureScene succeeds when mesh subtree is marked ephemeral");
+        bool saw_emote = false;
+        for (const auto &cmd : cmds)
+            if (cmd.attrs.count("id") && cmd.attrs.at("id") == "emote.root.part") saw_emote = true;
+        Check(!saw_emote, "3-arg CaptureScene omits ephemeral subtree commands");
+        fx.DeleteLayer("emote.root");
+
+        // P1.6: GLES glyph-only text layer participates in HitLayer/ContainsPoint.
+        Check(fx.LoadFont(name), "load font for glyph hit-test");
+        Check(fx.SetText("txt.link", "ABC", 12, 0xFFFFFF, 200), "create glyph-only text layer");
+        Check(fx.HitLayer(4, 4) == "txt.link", "GLES glyph-only text layer is hit-testable");
+        fx.DeleteLayer("txt.link");
+
+        // P1.8: delete=1, loop+yoyo, x/left alias replacement, DeleteTweens safety.
+        Check(fx.LoadSolidColor("flash", 0xFFFFFFFFu, 16, 16), "create flash layer");
+        fx.AddTween("flash", {{"alpha", "0,255"}, {"time", "100"}, {"yoyo", "1"}, {"delete", "1"}}, 0);
+        fx.Update(100);
+        Check(fx.GetLayerInfo("flash").found, "delete=1 keeps layer alive mid-tween");
+        fx.Update(200);
+        Check(!fx.GetLayerInfo("flash").found, "delete=1 deletes layer when finite tween completes");
+
+        fx.SetProps("yo", {{"left", "0"}});
+        fx.AddTween("yo", {{"left", "0,100"}, {"time", "100"}, {"loop", "-1"}, {"yoyo", "1"}}, 0);
+        fx.Update(150);
+        Check(std::abs(fx.GetLayerInfo("yo").left - 50.0f) < 0.5f,
+              "loop=-1 + yoyo=1 ping-pongs back cleanly");
+        fx.DeleteTweens("yo");
+        Check(std::abs(fx.GetLayerInfo("yo").left - 50.0f) < 0.5f,
+              "DeleteTweens on infinite loop does not snap layer to endpoint");
+
+        fx.SetProps("unstarted", {{"left", "77"}});
+        fx.AddTween("unstarted", {{"param", "left"}, {"to", "20"}, {"time", "100"}, {"delay", "50"}, {"yoyo", "1"}}, 0);
+        fx.DeleteTweens("unstarted");
+        Check(std::abs(fx.GetLayerInfo("unstarted").left - 77.0f) < 0.5f,
+              "DeleteTweens on unstarted from_current odd-yoyo preserves current value");
+
+        fx.SetProps("alias", {{"left", "0"}});
+        fx.AddTween("alias", {{"x", "0,100"}, {"time", "100"}}, 0);
+        fx.AddTween("alias", {{"param", "left"}, {"from", "10"}, {"to", "20"}, {"time", "100"}}, 0);
+        fx.Update(50);
+        Check(std::abs(fx.GetLayerInfo("alias").left - 15.0f) < 0.5f,
+              "left tween cleanly replaces prior x alias tween");
+
+        fx.Shutdown();
+    }
+    // Stage P2 regressions:
+    //  - Stale x/y/clip must not leak into CaptureScene -> RestoreScene
+    //  - Negative kerning applies to East-Asian glyphs without shrinking ASCII
+    //  - ValidateScene / RestoreScene accept splay (without id) and seplay cleanly
+    {
+        artc::Compositor p2;
+        p2.SetPackManager(&packs);
+        p2.Init(32, 32);
+        glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+        glViewport(0, 0, 32, 32);
+
+        Check(p2.LoadSolidColor("p2.pos", 0xFFFFFFFFu, 20, 20), "create p2.pos layer");
+        p2.SetProps("p2.pos", {{"x", "100"}, {"y", "200"}});
+        p2.SetProps("p2.pos", {{"left", "350"}, {"top", "450"}});
+
+        Check(p2.LoadSolidColor("p2.clip", 0xFF00FF00u, 20, 20), "create p2.clip layer");
+        p2.SetProps("p2.clip", {{"clip", "0,0,10,10"}});
+        Check(p2.GetLayerInfo("p2.clip").width == 10.0f &&
+              p2.GetLayerInfo("p2.clip").height == 10.0f,
+              "clip crops layer dimensions");
+        p2.SetProps("p2.clip", {{"clip", ""}});
+
+        std::vector<artc::SavedCommand> cmds;
+        std::string err;
+        Check(p2.CaptureScene(cmds, err), "capture scene after x/y->left/top and clip reset");
+        Check(p2.RestoreScene(cmds, err), "restore scene after x/y->left/top and clip reset");
+        const auto pos_info = p2.GetLayerInfo("p2.pos");
+        Check(pos_info.found && pos_info.left == 350.0f && pos_info.top == 450.0f,
+              "RestoreScene preserves left/top without stale x/y overwrite");
+        const auto clip_it = std::find_if(p2.Layers().begin(), p2.Layers().end(),
+                                          [](const artc::Layer &l) { return l.id == "p2.clip"; });
+        Check(clip_it != p2.Layers().end() &&
+              clip_it->u0 == 0.0f && clip_it->v0 == 0.0f &&
+              clip_it->u1 == 1.0f && clip_it->v1 == 1.0f &&
+              p2.GetLayerInfo("p2.clip").width == 20.0f &&
+              p2.GetLayerInfo("p2.clip").height == 20.0f,
+              "empty clip resets full UV crop across CaptureScene/RestoreScene");
+        p2.DeleteLayer("p2.pos");
+        p2.DeleteLayer("p2.clip");
+
+#if defined(ARTC_HAS_GLES)
+        Check(p2.LoadFont(name), "load synthetic font for East-Asian kerning test");
+        Check(p2.SetText("p2.ascii0", "ABCD", 20, 0xFFFFFF, 0, {{"kerning", "0"}}),
+              "layout ASCII with kerning=0");
+        Check(p2.SetText("p2.ascii_neg", "ABCD", 20, 0xFFFFFF, 0, {{"kerning", "-4"}}),
+              "layout ASCII with kerning=-4");
+        Check(p2.SetText("p2.cjk0", u8"あいうえ", 20, 0xFFFFFF, 0, {{"kerning", "0"}}),
+              "layout CJK with kerning=0");
+        Check(p2.SetText("p2.cjk_neg", u8"あいうえ", 20, 0xFFFFFF, 0, {{"kerning", "-4"}}),
+              "layout CJK with kerning=-4");
+        const float ascii_w0 = p2.GetLayerInfo("p2.ascii0").width;
+        const float ascii_wn = p2.GetLayerInfo("p2.ascii_neg").width;
+        const float cjk_w0 = p2.GetLayerInfo("p2.cjk0").width;
+        const float cjk_wn = p2.GetLayerInfo("p2.cjk_neg").width;
+        Check(ascii_w0 > 0.0f && ascii_wn == ascii_w0,
+              "negative kerning does not shrink pure ASCII width");
+        Check(cjk_wn > 0.0f && cjk_wn < cjk_w0,
+              "negative kerning shrinks East-Asian CJK width");
+        p2.DeleteLayer("p2.ascii0");
+        p2.DeleteLayer("p2.ascii_neg");
+        p2.DeleteLayer("p2.cjk0");
+        p2.DeleteLayer("p2.cjk_neg");
+#endif
+
+        Check(p2.LoadSolidColor("p2.scene", 0xFF336699u, 16, 16), "create p2.scene layer");
+        p2.SetProps("p2.scene", {{"left", "12"}, {"top", "18"}});
+        Check(p2.CaptureScene(cmds, err), "capture p2.scene");
+        cmds.push_back({"splay", {{"file", "bgm/theme.ogg"}, {"loop", "1"}, {"gain", "800"}}});
+        cmds.push_back({"seplay", {{"id", "2"}, {"file", "se/loop.ogg"}, {"loop", "1"}, {"gain", "750"}}});
+        Check(p2.ValidateScene(cmds, err), "ValidateScene accepts splay without id and seplay");
+        p2.DeleteLayer("p2.scene");
+        Check(p2.RestoreScene(cmds, err), "RestoreScene ignores splay and seplay cleanly");
+        const auto restored_scene = p2.GetLayerInfo("p2.scene");
+        Check(restored_scene.found && restored_scene.left == 12.0f &&
+              restored_scene.top == 18.0f && p2.Layers().size() == 1,
+              "RestoreScene reconstructs visual layers and ignores audio commands");
+
+        p2.Shutdown();
+    }
     std::filesystem::remove_all(save_directory);
     std::filesystem::remove(path);
     c.Shutdown();

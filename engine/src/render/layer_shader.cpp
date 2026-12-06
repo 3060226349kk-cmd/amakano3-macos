@@ -96,18 +96,24 @@ uint32_t LayerShaders::Compile(const std::string& source,bool wrap) {
     // Artemis PC effects are an HLSL subset; adapt them to GLSL first.
     std::string fragment=LooksLikeHlsl(source)?TranslateHlslToGlsl(source):source;
     {
-        static const std::regex vec4_decl(R"(\bvec4\s+([A-Za-z_]\w*)\b)");
-        std::set<std::string> vec4_names;
-        for(std::sregex_iterator it(fragment.begin(),fragment.end(),vec4_decl),end;it!=end;++it)
-            vec4_names.insert((*it)[1].str());
-        for(const auto& name:vec4_names) {
-            const std::regex assign_re("\\b"+name+R"(\s*=\s*([+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?f?)\s*;)");
-            fragment=std::regex_replace(fragment,assign_re,name+" = vec4($1);");
+        static const std::regex vec_decl(R"(\b(vec[234])\s+([A-Za-z_]\w*)\b)");
+        std::map<std::string,std::string> vec_vars;
+        for(std::sregex_iterator it(fragment.begin(),fragment.end(),vec_decl),end;it!=end;++it)
+            vec_vars[(*it)[2].str()]=(*it)[1].str();
+        for(const auto& kv:vec_vars) {
+            const std::regex assign_re("\\b"+kv.first+R"(\s*=\s*([+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)[fF]?\s*;)");
+            fragment=std::regex_replace(fragment,assign_re,kv.first+" = "+kv.second+"($1);");
         }
+        static const std::regex float_suffix_re(R"((\b\d+\.\d*|\.\d+|\b\d+[eE][+-]?\d+)[fF]\b)");
+        fragment=std::regex_replace(fragment,float_suffix_re,"$1");
     }
     size_t header_end=0;
     if(fragment.rfind("#version",0)==0){header_end=fragment.find('\n');if(header_end==std::string::npos)return 0;++header_end;}
 #if !defined(ARTC_USE_DESKTOP_GL)
+    {
+        static const std::regex low_prec_re(R"(\bprecision\s+(?:mediump|lowp)\s+float\s*;)");
+        fragment=std::regex_replace(fragment,low_prec_re,"precision highp float;");
+    }
     if(fragment.find("precision ")==std::string::npos) {
         fragment.insert(header_end,"precision highp float;\n");
     }
@@ -150,8 +156,8 @@ void LayerShaders::ReleaseGl() {
     }
     groups_.clear();
     if(copy_)glDeleteProgram(copy_);if(builtin_)glDeleteProgram(builtin_);if(white_)glDeleteTextures(1,&white_);
-    if(coverage_)glDeleteProgram(coverage_);
-    copy_=builtin_=white_=coverage_=0;
+    if(coverage_)glDeleteProgram(coverage_);if(quad_vbo_)glDeleteBuffers(1,&quad_vbo_);
+    copy_=builtin_=white_=coverage_=quad_vbo_=0;
 }
 bool LayerShaders::Allocate(Group& g,int w,int h) {
     if(g.width==w && g.height==h && g.raw.fbo)return true;
@@ -171,11 +177,25 @@ void LayerShaders::Quad(uint32_t p,const Surface& target,int w,int h,bool top_do
     glBindFramebuffer(GL_FRAMEBUFFER,target.fbo);glViewport(0,0,w,h);glUseProgram(p);
     Uniform(p,"artc_top_down",top_down?1:0);
     // a_pos.y is in top-down clip coordinates, a_uv in native texture coordinates.
-    const float v[]={-1,-1,0,0, 1,-1,1,0, -1,1,0,1, 1,1,1,1};
+    // Keep the static quad in a real GL VBO instead of a client-side array:
+    // ANGLE Metal's client-array streaming buffer can alias a_pos onto a_uv
+    // across many back-to-back draws in one frame (collapsing the full stage
+    // into [0,1]^2, the bottom-right quadrant).
+    if(!quad_vbo_) {
+        static constexpr float v[]={-1,-1,0,0, 1,-1,1,0, -1,1,0,1, 1,1,1,1};
+        glGenBuffers(1,&quad_vbo_);
+        glBindBuffer(GL_ARRAY_BUFFER,quad_vbo_);
+        glBufferData(GL_ARRAY_BUFFER,sizeof(v),v,GL_STATIC_DRAW);
+    } else {
+        glBindBuffer(GL_ARRAY_BUFFER,quad_vbo_);
+    }
     glDisableVertexAttribArray(2);glVertexAttrib1f(2,1);
-    glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,16,v);glEnableVertexAttribArray(0);
-    glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,16,v+2);glEnableVertexAttribArray(1);
+    glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,16,reinterpret_cast<const void*>(0));
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,16,reinterpret_cast<const void*>(2*sizeof(float)));
+    glEnableVertexAttribArray(1);
     glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    glBindBuffer(GL_ARRAY_BUFFER,0);
 }
 uint32_t LayerShaders::Begin(size_t depth,int w,int h,uint32_t parent,bool top_down) {
     if(depth>=32)return 0;
@@ -284,7 +304,9 @@ bool LayerShaders::End(size_t depth,const LayerEffect& effect,uint32_t parent,bo
         glUniform1i(glGetUniformLocation(p,"artc_fore"),0);
         glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,coverage.mask?coverage.mask:white_);
         glUniform1i(glGetUniformLocation(p,"artc_mask"),1);
-        glUniform2f(glGetUniformLocation(p,"artc_stage"),g.width,g.height);
+        const float cov_stage_w=static_cast<float>(coverage.stage_width>0?coverage.stage_width:g.width);
+        const float cov_stage_h=static_cast<float>(coverage.stage_height>0?coverage.stage_height:g.height);
+        glUniform2f(glGetUniformLocation(p,"artc_stage"),cov_stage_w,cov_stage_h);
         glUniformMatrix3fv(glGetUniformLocation(p,"artc_inverse"),1,GL_FALSE,coverage.inverse);
         glUniform4fv(glGetUniformLocation(p,"artc_rect"),1,coverage.rect);
         glUniform2f(glGetUniformLocation(p,"artc_mask_size"),std::max(1,coverage.mask_width),std::max(1,coverage.mask_height));
@@ -313,4 +335,8 @@ void LayerShaders::ReleaseGl() {}
 uint32_t LayerShaders::Begin(size_t,int,int,uint32_t,bool){return 0;}
 bool LayerShaders::End(size_t,const LayerEffect&,uint32_t,bool,float,const std::vector<std::pair<std::string,uint32_t>>&,const LayerCoverage&){return false;}
 #endif
+void LayerShaders::Clear() {
+    ReleaseGl();
+    programs_.clear();
+}
 }

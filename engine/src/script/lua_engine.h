@@ -69,6 +69,12 @@ public:
     bool DispatchTag(const std::string &tag,
                      const std::vector<std::pair<std::string, std::string>> &attrs,
                      bool apply_filter = true);
+    // Run the tag filter (function or per-tag table). Returns 0 allow, 1 block,
+    // 2 replace (fills *replacement). Exposed so AsbRunner can consult tag
+    // filters on native control-flow tags such as [stop 0="exskip"].
+    int FilterTag(const std::string &tag,
+                  const std::vector<std::pair<std::string, std::string>> &attrs,
+                  std::string *replacement);
     std::string ResolveValue(const std::string& value) const;
 
     // Macro variable scopes (text .iet KAG-style macros): the script runner
@@ -86,6 +92,7 @@ public:
     // 1 = tap, 8 = back, 13 = enter, ...) and drives onEnterFrame each frame.
     void PushKeyDown(int key);          // press (sets down + down edge)
     void PushKeyUp(int key);            // release (clears down, sets up edge)
+    void ReleaseAllKeys();              // release all held keys + cancel drag on focus loss
     void SetMousePoint(float x, float y);
     void SetTouchCount(int count);
     // Run the frame-bound Lua work: the registered onEnterFrame handler
@@ -99,6 +106,30 @@ public:
     // scene. wait_until_ is an absolute steady_clock deadline.
     void PauseClock();
     void ResumeClock();
+    // Advance the engine clock deterministically for fast-step offscreen QA.
+    void AdvanceClockMs(double dt_ms);
+
+    // Host window management bridge for [var system="fullscreen"],
+    // [exec command="fullscreen"|"minimize"], and iarsys64.dll [callnative].
+    struct WindowBridge {
+        std::function<bool()> is_fullscreen;
+        std::function<bool(bool)> set_fullscreen;
+        std::function<void()> minimize;
+        std::function<bool(int, int)> set_window_size;
+        std::function<bool(int *, int *, int *, int *)> get_desktop_size;
+        std::function<bool(int *, int *, int *, int *)> get_window_rect;
+    };
+    void SetWindowBridge(WindowBridge bridge) { window_bridge_ = std::move(bridge); }
+    const WindowBridge &GetWindowBridge() const { return window_bridge_; }
+    void SetSystemValue(const std::string &key, const std::string &val) { sysvals_[key] = val; }
+    std::string GetVariable(const std::string &name) const;
+    std::string ActiveMessageLayer() const { return msg_layer_; }
+    std::string ActiveMessageText() const;
+    std::vector<std::string> ActiveEmoteIds() const;
+    size_t ActiveVideoCount() const { return videos_.size(); }
+    bool TimedWaitActive() const { return timed_wait_; }
+    bool TextWaitActive() const { return text_wait_; }
+    bool AutoModeActive() const { return auto_enabled_; }
 
     // Whitelist-import only global gallery/script unlock bank (`g.script`) from
     // an official BOWG `saveg.dat`, preserving `g.system` (save slot headers)
@@ -164,7 +195,13 @@ public:
                 handler = true;
         }
         auto &e = lyevents_[id][ty];
-        if (handler || !e.has_handler) e.attrs = attrs;
+        const bool mode_toggle = mode && (*mode == "enable" || *mode == "disable");
+        // mode="enable"/"disable" only toggles an existing registration's gate —
+        // it must not overwrite attrs (e.g. `key="bt_save01"`) established at
+        // mode="init" when a script omits `key` on the toggle call.
+        if (!e.has_handler || (handler && !mode_toggle)) {
+            if (handler || !e.has_handler) e.attrs = attrs;
+        }
         e.has_handler = e.has_handler || handler;
         if (mode) {
             e.enabled = *mode != "disable";
@@ -211,11 +248,16 @@ public:
     // click_wait_announced_ so only actual transitions announce.
     void AnnounceWaitState(bool in_wait);
     void SetTimedWait(int ms, bool accept_input = false);
+    void SetTextWait(bool accept_input = true);
     bool IsWaiting();
+    bool SkipActive() const { return skip_enabled_ || control_skip_active_; }
     // Raw boundary query for the runner; unlike IsWaiting it does not expire
     // waits or suppress them while a debug replay is active.
     bool HasWaitState() const { return waiting_; }
-    void NotifyScriptStop() { if (auto_stop_stop_) SetAutoMode(false); }
+    void NotifyScriptStop() {
+        if (auto_stop_stop_) SetAutoMode(false);
+        SetSkipMode(false);
+    }
     void NotifyDebugSkipOut();
     // A layer/key handler executes above the interrupted script. Suspend its
     // wait without emitting a click-wait exit; restore it when the handler returns.
@@ -224,6 +266,7 @@ public:
         std::string sound_key, video_key;
         std::chrono::steady_clock::time_point deadline;
         double auto_elapsed;
+        bool text = false;
     };
     WaitState SuspendWait();
     void RestoreWait(const WaitState& state);
@@ -299,9 +342,10 @@ private:
     // var / debug (lua_tags_var.cpp)
     bool TagVarRaw(lua_State *L);
     bool TagDebugRaw(lua_State *L);
-    // input / auto-mode / event registries (lua_tags_input.cpp)
+    // input / auto-mode / skip / event registries (lua_tags_input.cpp)
     bool TagAutoMode(const std::string &tag, TagAttrs &m);
-    bool TagExecAutoMode(const std::string &tag, TagAttrs &m);
+    bool TagSkip(const std::string &tag, TagAttrs &m);
+    bool TagExec(const std::string &tag, TagAttrs &m);
     bool TagAutoModeEvent(const std::string &tag, TagAttrs &m);
     bool TagKeyConfig(const std::string &tag, TagAttrs &m);
     bool TagClickWait(const std::string &tag, TagAttrs &m);
@@ -321,6 +365,8 @@ private:
     bool TagTakeSs(const std::string &tag, TagAttrs &m);
     bool TagSaveSs(const std::string &tag, TagAttrs &m);
     bool TagWt(const std::string &tag, TagAttrs &m);
+    bool TagFile(const std::string &tag, TagAttrs &m);
+    bool TagCallNative(const std::string &tag, TagAttrs &m);
     bool TagNoOp(const std::string &tag, TagAttrs &m);
     // audio (lua_tags_audio.cpp)
     bool TagAudio(const std::string &tag, TagAttrs &m);
@@ -350,6 +396,7 @@ private:
     bool TagWordpartsRaw(lua_State *L);
     bool TagIndentRaw(lua_State *L);
     bool TagFont(const std::string &tag, TagAttrs &m);
+    bool TagFontEnd(const std::string &tag, TagAttrs &m);
     bool TagFontDefault(const std::string &tag, TagAttrs &m);
     bool TagFontInit(const std::string &tag, TagAttrs &m);
     bool TagFontClose(const std::string &tag, TagAttrs &m);
@@ -384,11 +431,6 @@ private:
     static int l_setEventHandler(lua_State *L);
     static int l_setEventFilter(lua_State *L);
     static int l_setTagFilter(lua_State *L);
-    // Run the tag filter (function or per-tag table). Returns 0 allow, 1 block,
-    // 2 replace (fills *replacement).
-    int FilterTag(const std::string &tag,
-                  const std::vector<std::pair<std::string, std::string>> &attrs,
-                  std::string *replacement);
     bool FilterEvent(const std::string& kind,
                      const std::vector<std::pair<std::string, std::string>>& attrs);
     int event_filter_ref_ = -2; // LUA_NOREF
@@ -398,6 +440,8 @@ private:
     void DispatchClick(float x, float y, bool allow_fallback);
     void AdvanceByInput();
     void SetAutoMode(bool enabled);
+    void SetSkipMode(bool enabled);
+    void SetControlSkip(bool active);
     void FireNamedEvent(const std::string &key);
     void UpdateVideos();
     void UpdateEmotes();
@@ -428,6 +472,12 @@ private:
     static int l_allkeyoff(lua_State *L);
 
     static LuaEngine *Self(lua_State *L);
+    // Engine-managed runtime status and platform keys live in sysvals_ only
+    // and must never be shadowed by vars_ or persisted into system.dat.
+    static bool IsManagedSysKey(const std::string &name);
+    // Drop engine-side per-layer registries (videos, emotes, msg_text, events,
+    // hover, drag) for a deleted layer subtree.
+    void CleanupDeletedLayerState(const std::string &lid);
 
     // Magic path registry (e:setMagicPath{"bg", "background"}): a pack path
     // starting with ":word/rest" resolves to "<registered>/rest" (official
@@ -462,6 +512,7 @@ private:
     float drag_off_x_ = 0, drag_off_y_ = 0;
     bool waiting_ = false;                              // click-wait gating
     bool timed_wait_ = false;
+    bool text_wait_ = false;                            // [wait scenario=1] text-reveal wait
     bool wait_accept_input_ = true;
     bool click_wait_announced_ = false;
     // Tracks whether a text tween is pending while a click wait stays
@@ -476,6 +527,7 @@ private:
     // l_getScriptWaitReason must not re-enter IsWaiting()/SetWaiting().
     bool announcing_ = false;
     bool auto_allowed_ = true, auto_enabled_ = false;
+    bool skip_allowed_ = true, skip_enabled_ = false, control_skip_active_ = false;
     bool auto_stop_click_ = true, auto_stop_stop_ = true;
     std::vector<std::string> auto_sync_se_;
     AutoReadTimer auto_timer_;
@@ -487,8 +539,8 @@ private:
     // KrKr2-Next: [wait se=N] — released when voice N stops (or by input).
     bool se_wait_ = false;
     std::string wait_se_key_;
-    // KrKr2-Next: setonsoundfinish {id, function} — fired once the voice ends.
-    std::map<std::string, std::string> onsoundfinish_;
+    // KrKr2-Next: setonsoundfinish {id, function, ...} — fired once the voice ends.
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> onsoundfinish_;
     // A [trans] tag began a transition; its following wait gates on animation.
     bool transition_wait_ = false;
     // audio backend (splay/seplay/voplay) — non-owning (EngineContext owns)
@@ -514,6 +566,7 @@ private:
     struct MessagePage {
         std::string text;
         std::vector<TextRuby> ruby;
+        std::vector<TextSpan> spans;
         bool ruby_active = false;
         size_t ruby_start = 0;
         std::string ruby_text;
@@ -522,8 +575,11 @@ private:
     // `font` tag state: face load-once + per-layer text-area rects.
     // Official semantics: a `font` tag restyles the layer selected by the
     // LAST chgmsg (font_of_), so each message slot keeps its own rect.
+    // Inline `[font ...]...[/font]` overrides push onto `font_stack_` so
+    // `[/font]` restores the enclosing layer style without clobbering it.
     bool font_loaded_ = false;
     std::map<std::string, std::map<std::string, std::string>> font_of_;
+    std::map<std::string, std::vector<std::map<std::string, std::string>>> font_stack_;
     std::map<std::string, std::string> font_main_;   // widest visible area
     std::map<std::string, std::string> font_name_;   // small visible area
     std::map<std::string, std::string> font_defaults_; // [fontdefault]
@@ -534,7 +590,8 @@ private:
     std::string link_file_, link_label_;
     std::chrono::steady_clock::time_point wait_until_;
     std::set<std::string> seen_tags_;                   // first-occurrence tag trace
-    int msg_layer_height_ = 50;                     // font tag height → get_message_layer_height
+    int msg_layer_width_ = 0;                       // font tag width → get_message_layer_width fallback
+    int msg_layer_height_ = 50;                     // font tag height → get_message_layer_height fallback
     std::function<void(const std::string &, const std::string &)> jump_handler_;
     std::function<void(const std::string &, const std::string &)> call_handler_;
     std::function<void(const std::string &)> stop_handler_;
@@ -546,6 +603,7 @@ private:
     bool saving_ = false;
     std::string save_dir_;   // game directory for system.dat / saves
     std::function<bool(DialogRequest &)> dialog_handler_;
+    WindowBridge window_bridge_;
     SnapshotImage save_image_;
     InputState input_;
     bool pending_click_ = false;

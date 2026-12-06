@@ -29,7 +29,22 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
     size_t data_size=0;
     const char *data = lua_tolstring(L, -1, &data_size);
     if (name && data) {
-        vars_[name] = ResolveValue(std::string(data,data_size));
+        const std::string key(name);
+        const std::string resolved = ResolveValue(std::string(data, data_size));
+        if (IsManagedSysKey(key)) {
+            // Engine-managed runtime status/platform keys stay in sysvals_ so
+            // script resets (e.g. fileio.lua setting s.status.controlskip=0)
+            // never shadow live engine status inside vars_.
+            vars_.erase(key);
+            const std::string bare = key.substr(2);
+            const bool active = !resolved.empty() && resolved != "0";
+            if (bare == "status.controlskip") SetControlSkip(active);
+            else if (bare == "status.automode") SetAutoMode(active);
+            else if (bare == "status.commandskip") SetSkipMode(active);
+            else if (bare.rfind("status.", 0) == 0) sysvals_[bare] = resolved;
+        } else {
+            vars_[key] = resolved;
+        }
         lua_pop(L, 2);
         return true;
     }
@@ -48,9 +63,17 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
             return ResolveValue(field(k));
         };
         const std::string S(sys);
+        auto erase_tree = [&](const std::string &root) {
+            vars_.erase(root);
+            const std::string prefix = root + ".";
+            for (auto it = vars_.lower_bound(prefix);
+                 it != vars_.end() && it->first.compare(0, prefix.size(), prefix) == 0;) {
+                it = vars_.erase(it);
+            }
+        };
         if (S == "delete") {
             if (std::string(name).empty()) vars_.clear();
-            else vars_.erase(name);
+            else erase_tree(name);
         } else if (S == "var_exist") {
             const std::string target = field("target");
             const bool exists = vars_.count(target) || sysvals_.count(target);
@@ -100,8 +123,14 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
             vars_[name] = UrlEncode(rfield("source"));
         } else if (S == "url_decode") {
             vars_[name] = UrlDecode(rfield("source"));
-        } else if (S == "fullscreen" || S == "minimize") {
-            vars_[name] = "0";
+        } else if (S == "fullscreen") {
+            const bool fs = window_bridge_.is_fullscreen
+                ? window_bridge_.is_fullscreen()
+                : (sysvals_.count("fullscreen") && sysvals_["fullscreen"] != "0");
+            vars_[name] = fs ? "1" : "0";
+        } else if (S == "minimize") {
+            const bool min_st = sysvals_.count("minimize") && sysvals_["minimize"] != "0";
+            vars_[name] = min_st ? "1" : "0";
         } else if (S == "screen_width") {
             vars_[name] = sysvals_.count("screen_width")
                                 ? sysvals_["screen_width"] : "1280";
@@ -115,6 +144,14 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
                 std::string low = file;
                 for (char &c : low) c = static_cast<char>(std::tolower((unsigned char)c));
                 exists = low.compare(low.size() - 4, 4, ".exe") == 0;
+                if (!exists) {
+                    const size_t slash = low.find_last_of("/\\");
+                    const std::string base = (slash == std::string::npos) ? low : low.substr(slash + 1);
+                    if ((base == "iarsys64.dll" || base == "iarsys.dll") &&
+                        bool(window_bridge_.set_window_size)) {
+                        exists = true;
+                    }
+                }
             }
             if (!exists && packs_) exists = packs_->Exists(file);
             const std::string save = field("save");
@@ -141,12 +178,63 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
                     {"hour",date.tm_hour},{"minute",date.tm_min},{"second",date.tm_sec}})
                     vars_[prefix+field.first]=std::to_string(field.second);
             } else Log(kLogError,"date: local wall clock conversion failed");
-        } else if (std::string(sys) == "get_message_layer_height") {
-            // Framework query (msg/ui.lua uihelp_over): the message
-            // layer's content height after font layout — used to center
-            // UI help text vertically. We approximate with the height of
-            // the most recent `font` tag.
-            vars_[name] = std::to_string(msg_layer_height_);
+        } else if (S == "get_message_layer_width") {
+            std::string lid = field("id");
+            if (lid.empty()) lid = msg_layer_;
+            int cw = 0, ch = 0;
+            if (compositor_ && !lid.empty() && compositor_->GetMessageLayerMetrics(lid, cw, ch) && cw > 0)
+                vars_[name] = std::to_string(cw);
+            else
+                vars_[name] = std::to_string(msg_layer_width_);
+        } else if (S == "get_message_layer_height") {
+            // Framework query (msg/ui.lua uihelp_over, sm.lua, line.lua, boot.lua):
+            // prefer the actual rendered content height when text is present on the
+            // layer, falling back to the most recent `font` tag's height attribute.
+            std::string lid = field("id");
+            if (lid.empty()) lid = msg_layer_;
+            int cw = 0, ch = 0;
+            if (compositor_ && !lid.empty() && compositor_->GetMessageLayerMetrics(lid, cw, ch) && ch > 0)
+                vars_[name] = std::to_string(ch);
+            else
+                vars_[name] = std::to_string(msg_layer_height_);
+        } else if (S == "get_message_tags") {
+            // Framework query (msg/message.lua gaiji): returns active message-layer
+            // tag strings at `<name>.0`, `<name>.1`, ... formatted as
+            // "font,key1,val1,key2,val2,...".
+            const std::string nm(name);
+            erase_tree(nm);
+            std::string lid = field("id");
+            if (lid.empty()) lid = msg_layer_;
+            std::map<std::string, std::string> fr = font_defaults_;
+            const auto st_it = font_stack_.find(lid);
+            const auto fo = font_of_.find(lid);
+            if (st_it != font_stack_.end() && !st_it->second.empty()) {
+                for (const auto &kv : st_it->second.front()) fr[kv.first] = kv.second;
+            } else if (fo != font_of_.end()) {
+                for (const auto &kv : fo->second) fr[kv.first] = kv.second;
+            } else {
+                const auto &visible = lid.find("name") != std::string::npos ? font_name_ : font_main_;
+                for (const auto &kv : visible) fr.emplace(kv);
+            }
+            if (!fr.count("size")) fr["size"] = "40";
+            if (!fr.count("spacebottom")) fr["spacebottom"] = "0";
+            if (!fr.count("spacetop")) fr["spacetop"] = "0";
+            std::string encoded = "font";
+            for (const auto &kv : fr) {
+                encoded.push_back(',');
+                encoded += kv.first;
+                encoded.push_back(',');
+                encoded += kv.second;
+            }
+            vars_[nm + ".0"] = encoded;
+            vars_[nm + ".1"] = "0";
+            vars_[nm + ".size"] = "1";
+        } else if (S == "get_exe_parameter" || S == "file_crc") {
+            vars_[name] = "";
+        } else if (S == "get_font") {
+            const std::string nm(name);
+            erase_tree(nm);
+            vars_[nm + ".0"] = "0";
         } else if (std::string(sys) == "get_layer_info") {
             // slider_dragX reads the pinned layer's stored left to derive
             // the drag percentage — return the raw stored offsets.

@@ -1725,11 +1725,12 @@ static artc::PsbDocument AtlasCacheDoc(const std::vector<std::string>& sources,i
         {"metadata",F::O({{"base",F::O({{"chara",F::S("body")},{"motion",F::S("idle")}})}})}});
     return doc;
 }
-static artc::PsbValue AtlasIcon(int left,int top,int w,int h,bool mips=false) {
+static artc::PsbValue AtlasIcon(int left,int top,int w,int h,bool mips=false,double resolution=0) {
     namespace F=emote_fixture;
     auto v=F::O({{"left",F::N(left)},{"top",F::N(top)},{"width",F::N(w)},{"height",F::N(h)},
         {"originX",F::N(1)},{"originY",F::N(2)}});
     if(mips)v.object["mipMap"]=F::N(1);
+    if(resolution!=0)v.object["resolution"]=F::N(resolution);
     return v;
 }
 static void AtlasCacheTests() {
@@ -1738,7 +1739,9 @@ static void AtlasCacheTests() {
     std::vector<uint8_t> rgba8(32);
     for(size_t i=0;i<rgba8.size();++i)rgba8[i]=uint8_t(10+i*7);
     const auto equal_images=[](const artc::EmoteImage& a,const artc::EmoteImage& b) {
-        return a.width==b.width && a.height==b.height && a.origin_x==b.origin_x && a.origin_y==b.origin_y && a.rgba==b.rgba;
+        return a.width==b.width && a.height==b.height &&
+               a.pixel_width==b.pixel_width && a.pixel_height==b.pixel_height &&
+               a.origin_x==b.origin_x && a.origin_y==b.origin_y && a.rgba==b.rgba;
     };
     {   // Scene: four nodes over three icons of one atlas decode the atlas once.
         auto doc=AtlasCacheDoc({"tex"},4,2,"RGBA8",rgba8,{{"tex","a"},{"tex","b"},{"tex","a"},{"tex","c"}},
@@ -1797,8 +1800,54 @@ static void AtlasCacheTests() {
             }
         }
     }
-    {   // Retained-image budget counts crops (128 MiB), never the decoded atlas scratch.
+    {   // HiDPI shared-atlas icons (resolution=2): crop physical (w*2 x h*2)
+        // pixels at (left, top) while preserving 1x logical width/height and
+        // motion coordinates in the compositor.
+        const int aw=8,ah=4;
+        std::vector<uint8_t> hi_atlas(size_t(aw)*ah*4);
+        for(int y=0;y<ah;++y) for(int x=0;x<aw;++x) {
+            const size_t at=(size_t(y)*aw+x)*4;
+            hi_atlas[at+0]=uint8_t(x*30+1);
+            hi_atlas[at+1]=uint8_t(y*60+2);
+            hi_atlas[at+2]=uint8_t(x+y*16);
+            hi_atlas[at+3]=255;
+        }
+        auto doc=AtlasCacheDoc({"tex"},aw,ah,"RGBA8",hi_atlas,{{"tex","hi"}},
+            {{{"hi",AtlasIcon(2,0,3,2,false,2)},
+              {"oob",AtlasIcon(4,0,3,2,false,2)},
+              {"badres",AtlasIcon(0,0,2,2,false,-2)}}});
+        auto model=std::make_shared<artc::EmoteModel>();Check(model->Load(doc,error),error.c_str());
+        artc::EmoteImage img;
+        Check(model->Image("tex","hi",img,error),error.c_str());
+        Check(img.width==3 && img.height==2 && img.pixel_width==6 && img.pixel_height==4 &&
+              img.rgba.size()==6u*4u*4u,"resolution=2 icon keeps logical 3x2 and crops 6x4 physical pixels");
+        // Verify bottom-right physical pixel (atlas x=7, y=3 -> crop x=5, y=3)
+        // is present (proving all 4 quadrants are cropped, not just top-left).
+        const size_t br=(3u*6u+5u)*4u;
+        Check(img.rgba[br+0]==uint8_t(7*30+1) && img.rgba[br+1]==uint8_t(3*60+2) &&
+              img.rgba[br+2]==uint8_t(7+3*16) && img.rgba[br+3]==255,
+              "resolution=2 crop includes bottom-right physical quadrant");
+        artc::EmoteImage bad;
+        Check(!model->Image("tex","oob",bad,error) && error=="invalid E-mote atlas crop",
+              "resolution=2 crop exceeding atlas bounds is rejected");
+        Check(!model->Image("tex","badres",bad,error) && error=="invalid E-mote atlas crop",
+              "negative icon resolution is rejected");
+
+        artc::EmoteScene hi_scene;Check(hi_scene.Load(model,error),error.c_str());
+        artc::Compositor comp;comp.Init(64,64);
+        Check(hi_scene.Render(comp,"100",0,{},error),error.c_str());
+        const artc::Layer* part=nullptr;
+        for(const auto& l:comp.Layers()) if(l.id.rfind("100.",0)==0 && l.texture){part=&l;break;}
+        Check(part && part->tex_w==6 && part->tex_h==4 && part->w==3 && part->h==2,
+              "EmoteScene uploads 6x4 HiDPI texture while keeping 3x2 logical quad");
+        float ex=0,ey=0,ew=0,eh=0,ea=0;bool ev=false;
+        comp.EffectiveRect(*part,&ex,&ey,&ew,&eh,&ea,&ev);
+        Check(ev && ex==-1 && ey==-2 && ew==3 && eh==2,
+              "HiDPI E-mote part stays at 1x logical origin and dimensions on stage");
+    }
+    {   // Retained-image budget counts crops (kEmoteSceneImageBudgetBytes), never the decoded atlas scratch.
         const int w=4096,h=2048,band=512;    // DXT1 zero blocks: 4 MiB in, 32 MiB atlas, 8 MiB per icon
+        const int max_icons=int(artc::kEmoteSceneImageBudgetBytes/(size_t(w)*band*4));
         std::vector<std::pair<std::string,artc::PsbValue>> icons;
         std::vector<std::pair<std::string,std::string>> used;
         const auto build=[&](int count) {
@@ -1812,13 +1861,13 @@ static void AtlasCacheTests() {
         auto small=std::make_shared<artc::EmoteModel>();
         Check(small->Load(build(2),error),error.c_str());artc::EmoteScene scene;
         Check(scene.Load(small,error) && scene.LoadAtlasDecodes()==1,"small atlas scene loads");
-        auto exact=std::make_shared<artc::EmoteModel>();Check(exact->Load(build(16),error),error.c_str());
+        auto exact=std::make_shared<artc::EmoteModel>();Check(exact->Load(build(max_icons),error),error.c_str());
         artc::EmoteScene full_scene;
         Check(full_scene.Load(exact,error) && full_scene.LoadAtlasDecodes()==1,
-              "exactly 128 MiB of retained crops still loads (atlas scratch not counted)");
-        auto over=std::make_shared<artc::EmoteModel>();Check(over->Load(build(17),error),error.c_str());
+              "retained crops up to kEmoteSceneImageBudgetBytes still load (atlas scratch not counted)");
+        auto over=std::make_shared<artc::EmoteModel>();Check(over->Load(build(max_icons+1),error),error.c_str());
         Check(!scene.Load(over,error) && error.find("exceed memory limit")!=std::string::npos,
-              "retained crops above 128 MiB are rejected");
+              "retained crops above kEmoteSceneImageBudgetBytes are rejected");
         std::vector<artc::EmoteSceneLayer> layers;
         Check(scene.LoadAtlasDecodes()==1 && scene.Evaluate(0,{},layers,error) && layers.size()==2,
               "failed Load keeps the previous scene");

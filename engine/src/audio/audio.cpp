@@ -17,6 +17,7 @@
 #include <vector>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 #include "log/logger.h"
 #include "pack/pack_manager.h"
@@ -33,26 +34,153 @@ namespace artc {
 // --------------------------------------------------------------------------
 #if !defined(ARTC_AUDIO_OPENSL)
 
-struct Audio::Impl { PackManager *packs = nullptr; };
+struct Audio::Impl {
+    struct MutedVoice {
+        std::unique_ptr<PcmStream> source;
+        int sample_rate = 48000;
+        uint64_t submitted_frames = 0;
+        uint64_t rendered_frames = 0;
+        int64_t presented_frames = 0;
+        double frac_frames = 0.0;
+        bool finished = false;
+        bool started = false;
+    };
+    PackManager *packs = nullptr;
+    mutable std::mutex mutex;
+    bool paused = false;
+    bool muted = false;
+    std::map<std::string, std::unique_ptr<MutedVoice>> voices;
+};
 
-Audio::Audio() : impl_(new Impl) {}
-Audio::~Audio() { impl_->packs = nullptr; delete impl_; }
-void Audio::Init(PackManager *p) { impl_->packs = p; }
-void Audio::Shutdown() {}
-bool Audio::Play(const std::string &key, const std::string &file, bool loop, int) {
+Audio::Audio() : impl_(new Impl) {
+    auto env_on = [](const char *k) {
+        const char *v = std::getenv(k);
+        return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    };
+    if (env_on("AMAKANO3_MUTE") || env_on("ARTC_MUTE") || env_on("ARTC_AUDIO_MUTE")) {
+        impl_->muted = true;
+    }
+}
+Audio::~Audio() { Shutdown(); delete impl_; }
+void Audio::Init(PackManager *p) {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    impl_->packs = p;
+}
+void Audio::Shutdown() {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    impl_->voices.clear();
+    impl_->packs = nullptr;
+}
+bool Audio::Play(const std::string &key, const std::string &file, bool loop, int vol) {
     Log(kLogInfo, "audio(host): play " + key + " " + file + " loop=" +
                       std::to_string(loop));
-    return impl_->packs != nullptr;
+    PackManager *packs = nullptr;
+    bool muted = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mutex);
+        packs = impl_->packs;
+        muted = impl_->muted;
+    }
+    if (!packs) return false;
+    if (!muted) return true;
+    auto source = std::make_unique<VorbisStream>();
+    if (!source->Open([packs](const std::string &name, std::vector<uint8_t> &bytes) {
+            return packs->Read(name, bytes);
+        }, file, loop)) {
+        return false;
+    }
+    return PlayStream(key, std::move(source), vol);
 }
-bool Audio::PlayStream(const std::string&, std::unique_ptr<PcmStream>, int) { return false; }
-double Audio::PlaybackMs(const std::string&) const { return -1; }
-void Audio::Stop(const std::string &) {}
-void Audio::StopAll() {}
-bool Audio::IsPlaying(const std::string &) const { return false; }
+bool Audio::PlayStream(const std::string &key, std::unique_ptr<PcmStream> source, int) {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    if (!impl_->muted || !source) return false;
+    auto v = std::make_unique<Impl::MutedVoice>();
+    v->sample_rate = source->SampleRate() > 0 ? source->SampleRate() : 48000;
+    v->source = std::move(source);
+    v->started = !impl_->paused;
+    impl_->voices[key] = std::move(v);
+    return true;
+}
+double Audio::PlaybackMs(const std::string &key) const {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    if (!impl_->muted) return -1;
+    const auto it = impl_->voices.find(key);
+    if (it == impl_->voices.end() || !it->second) return -1;
+    const auto &v = *it->second;
+    if (!v.started || v.sample_rate <= 0) return -1;
+    return 1000.0 * static_cast<double>(v.presented_frames) / static_cast<double>(v.sample_rate);
+}
+void Audio::Stop(const std::string &key) {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    impl_->voices.erase(key);
+}
+void Audio::StopAll() {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    impl_->voices.clear();
+}
+bool Audio::IsPlaying(const std::string &key) const {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    if (!impl_->muted) return false;
+    const auto it = impl_->voices.find(key);
+    if (it == impl_->voices.end() || !it->second) return false;
+    const auto &v = *it->second;
+    if (!v.finished) return true;
+    return static_cast<double>(v.presented_frames) < static_cast<double>(v.submitted_frames);
+}
 void Audio::SetVolume(const std::string &, int) {}
 void Audio::SetPan(const std::string &, int) {}
-void Audio::PauseAll() {}
-void Audio::ResumeAll() {}
+void Audio::PauseAll() {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    impl_->paused = true;
+}
+void Audio::ResumeAll() {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    impl_->paused = false;
+    for (auto &kv : impl_->voices) {
+        if (kv.second) kv.second->started = true;
+    }
+}
+void Audio::SetMasterMute(bool muted) {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    impl_->muted = muted;
+    if (!muted) impl_->voices.clear();
+}
+bool Audio::IsMasterMuted() const {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    return impl_->muted;
+}
+void Audio::AdvanceMuted(double dt_ms) {
+    if (dt_ms <= 0.0 || !std::isfinite(dt_ms)) return;
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    if (!impl_->muted || impl_->paused) return;
+    int16_t scratch[4096];
+    for (auto &kv : impl_->voices) {
+        if (!kv.second || !kv.second->started) continue;
+        auto &v = *kv.second;
+        const double rate_khz = v.sample_rate > 0 ? (static_cast<double>(v.sample_rate) / 1000.0) : 48.0;
+        const double exact = dt_ms * rate_khz + v.frac_frames;
+        const int64_t step_i = std::llround(exact);
+        if (step_i <= 0) {
+            v.frac_frames = exact;
+            continue;
+        }
+        v.frac_frames = exact - static_cast<double>(step_i);
+        size_t remaining = static_cast<size_t>(step_i);
+        while (remaining > 0 && v.source && !v.source->Ended()) {
+            const size_t chunk = std::min<size_t>(remaining, 2048);
+            const size_t written = v.source->ReadStereo(scratch, chunk);
+            v.submitted_frames += written;
+            if (v.source->Ended() || written == 0) {
+                v.finished = true;
+                break;
+            }
+            remaining -= written;
+        }
+        if (v.source && v.source->Ended()) v.finished = true;
+        v.rendered_frames += static_cast<uint64_t>(step_i);
+        v.presented_frames = static_cast<int64_t>(v.rendered_frames);
+    }
+}
 
 #else // __ANDROID__ ---------------------------------------------------------
 
@@ -305,26 +433,29 @@ void Audio::SetPan(const std::string& key, int pan) {
 }
 
 void Audio::PauseAll() {
-    impl_->paused = true;
     std::vector<std::shared_ptr<Impl::Voice>> snapshot;
     {
         std::lock_guard<std::mutex> lk(impl_->voices_mutex);
+        impl_->paused = true;
         for (const auto& kv : impl_->voices) snapshot.push_back(kv.second);
     }
     for (const auto& v : snapshot)
         (*v->play)->SetPlayState(v->play, SL_PLAYSTATE_PAUSED);
 }
 void Audio::ResumeAll() {
-    impl_->paused = false;
     std::vector<std::shared_ptr<Impl::Voice>> snapshot;
     {
         std::lock_guard<std::mutex> lk(impl_->voices_mutex);
+        impl_->paused = false;
         for (const auto& kv : impl_->voices) snapshot.push_back(kv.second);
     }
     for (const auto& v : snapshot)
         (*v->play)->SetPlayState(v->play, SL_PLAYSTATE_PLAYING);
     impl_->feed_cv.notify_all();
 }
+void Audio::SetMasterMute(bool) {}
+bool Audio::IsMasterMuted() const { return false; }
+void Audio::AdvanceMuted(double) {}
 
 #endif // __ANDROID__
 } // namespace artc

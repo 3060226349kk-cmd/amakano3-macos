@@ -76,7 +76,13 @@ int RunDrive(const std::string &pack, const std::string &osName, int frames,
     // Single assembly point: EngineContext owns packs/ini/audio/compositor/
     // lua/runner (the CLI host runs the compositor's no-GL stub path).
     auto ctx = std::make_unique<EngineContext>();
-    if (!ctx->Open(pack, osName, {})) {
+    // ARTC_SAVE_DIR keeps QA runs out of the (read-only) game directory:
+    // without it the engine writes system.dat beside the pack.
+    const char *save_override = std::getenv("ARTC_SAVE_DIR");
+    const bool opened = (save_override && *save_override)
+        ? ctx->Open(pack, osName, {}, std::string(save_override))
+        : ctx->Open(pack, osName, {});
+    if (!opened) {
         Log(kLogError, "OpenChain failed: " + pack);
         return 1;
     }

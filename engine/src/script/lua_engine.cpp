@@ -696,6 +696,7 @@ LuaEngine::~LuaEngine() {
     stop_handler_ = {};
     videos_.clear(); // players release their output before Audio is destroyed
     emotes_.clear();
+    if (compositor_) compositor_->SetAutoDeleteCallback(nullptr);
     // Audio / AudioChannels are non-owning (EngineContext owns them).
     sounds_ = nullptr;
     audio_ = nullptr;
@@ -721,12 +722,47 @@ void LuaEngine::ResumeClock() {
     if (script_runner_) script_runner_->ShiftWaitDeadlines(*this, dt);
     clock_paused_ = false;
 }
+void LuaEngine::AdvanceClockMs(double dt_ms) {
+    if (dt_ms <= 0.0 || !std::isfinite(dt_ms) || clock_paused_) return;
+    const auto delta = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double, std::milli>(dt_ms));
+    init_time_ -= delta;
+    wait_until_ -= delta;
+    if (script_runner_) script_runner_->ShiftWaitDeadlines(*this, -delta);
+}
+std::string LuaEngine::GetVariable(const std::string &name) const {
+    const auto it = vars_.find(name);
+    if (it != vars_.end()) return it->second;
+    const auto sit = sysvals_.find(name);
+    return sit != sysvals_.end() ? sit->second : std::string();
+}
+std::string LuaEngine::ActiveMessageText() const {
+    const auto it = msg_text_.find(msg_layer_);
+    if (it != msg_text_.end() && !it->second.text.empty()) return it->second.text;
+    for (const auto &kv : msg_text_) {
+        if (!kv.second.text.empty()) return kv.second.text;
+    }
+    return {};
+}
+std::vector<std::string> LuaEngine::ActiveEmoteIds() const {
+    std::vector<std::string> ids;
+    ids.reserve(emotes_.size());
+    for (const auto &kv : emotes_) ids.push_back(kv.first);
+    return ids;
+}
 void LuaEngine::ResumeAudio() { if (audio_) audio_->ResumeAll(); }
 
 // ---- input & frame hooks ----
 
 void LuaEngine::PushKeyDown(int key) { input_.Press(key); }
 void LuaEngine::PushKeyUp(int key) { input_.Release(key); }
+void LuaEngine::ReleaseAllKeys() {
+    input_.ReleaseAll();
+    touch_count_ = 0;
+    pending_click_ = false;
+    SetControlSkip(false);
+    CancelDrag();
+}
 
 void LuaEngine::SetMousePoint(float x, float y) { mouse_x_ = x; mouse_y_ = y; HoverMove(x, y); }
 void LuaEngine::SetTouchCount(int count) { touch_count_ = count; }
@@ -770,6 +806,18 @@ void ApplyLuaStdlibBlockList(lua_State *L) {
     static const char *const kOsBanned[] = {"execute", "exit", "remove", "rename",
                                             "setlocale", "tmpname", "system"};
     DropFields(L, "os", kOsBanned, sizeof(kOsBanned) / sizeof(kOsBanned[0]));
+    // Sandboxed os.execute: never spawns a shell; per Lua 5.1 spec, returning 0
+    // reports that no command processor is available (e.g. updater.lua probes
+    // `os.execute() == 1`).
+    lua_getglobal(L, "os");
+    if (lua_istable(L, -1)) {
+        lua_pushcfunction(L, [](lua_State *Ls) -> int {
+            lua_pushinteger(Ls, 0);
+            return 1;
+        });
+        lua_setfield(L, -2, "execute");
+    }
+    lua_pop(L, 1);
     static const char *const kIoBanned[] = {"popen", "tmpfile", "input", "output"};
     DropFields(L, "io", kIoBanned, sizeof(kIoBanned) / sizeof(kIoBanned[0]));
     // NOTE: loadstring stays reachable — the pluto save codec (src/script/
@@ -787,7 +835,12 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
                      Compositor *compositor, Audio *audio, AudioChannels *sounds) {
     packs_ = packs;
     compositor_ = compositor;
-    if(compositor_)compositor_->SetSaveDirectory(save_dir_);
+    if (compositor_) {
+        compositor_->SetSaveDirectory(save_dir_);
+        compositor_->SetAutoDeleteCallback([this](const std::string &lid) {
+            CleanupDeletedLayerState(lid);
+        });
+    }
     // Non-owning: EngineContext constructs and initializes Audio/AudioChannels.
     audio_ = audio;
     sounds_ = sounds;
@@ -811,6 +864,59 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
     init_time_ = std::chrono::steady_clock::now();
     luaL_openlibs(L_);
     ApplyLuaStdlibBlockList(L_);
+    // Sandbox io.open so Lua scripts can never open write/append handles outside
+    // save_dir_ (protects read-only game directories and working directories).
+    if (!std::getenv("ARTC_LUA_STDLIB") ||
+        std::strcmp(std::getenv("ARTC_LUA_STDLIB"), "stock") != 0) {
+        lua_getglobal(L_, "io");
+        if (lua_istable(L_, -1)) {
+            lua_getfield(L_, -1, "open");
+            if (lua_isfunction(L_, -1)) {
+                lua_pushcclosure(L_, [](lua_State *Ls) -> int {
+                    const char *fname = luaL_checkstring(Ls, 1);
+                    const char *mode = luaL_optstring(Ls, 2, "r");
+                    const bool wants_write = (std::strchr(mode, 'w') != nullptr ||
+                                              std::strchr(mode, 'a') != nullptr ||
+                                              std::strchr(mode, '+') != nullptr);
+                    if (wants_write) {
+                        LuaEngine *self = Self(Ls);
+                        std::string safe = self ? SavePath(self->save_dir_, fname) : std::string();
+                        if (safe.empty() && self && !self->save_dir_.empty()) {
+                            std::string rel(fname);
+                            std::replace(rel.begin(), rel.end(), '\\', '/');
+                            std::string base = self->save_dir_;
+                            std::replace(base.begin(), base.end(), '\\', '/');
+                            while (!base.empty() && base.back() == '/') base.pop_back();
+                            if (!base.empty() && rel.size() > base.size() + 1 &&
+                                rel.compare(0, base.size(), base) == 0 && rel[base.size()] == '/') {
+                                safe = SavePath(self->save_dir_, rel.substr(base.size() + 1));
+                            }
+                        }
+                        if (safe.empty()) {
+                            lua_pushnil(Ls);
+                            lua_pushstring(Ls, "io.open write blocked outside save_dir");
+                            return 2;
+                        }
+                        lua_pushvalue(Ls, lua_upvalueindex(1));
+                        lua_pushlstring(Ls, safe.data(), safe.size());
+                        lua_pushstring(Ls, mode);
+                        lua_call(Ls, 2, LUA_MULTRET);
+                        return lua_gettop(Ls) - 2;
+                    }
+                    const int top_before = lua_gettop(Ls);
+                    lua_pushvalue(Ls, lua_upvalueindex(1));
+                    lua_pushvalue(Ls, 1);
+                    lua_pushstring(Ls, mode);
+                    lua_call(Ls, 2, LUA_MULTRET);
+                    return lua_gettop(Ls) - top_before;
+                }, 1);
+                lua_setfield(L_, -2, "open");
+            } else {
+                lua_pop(L_, 1);
+            }
+        }
+        lua_pop(L_, 1);
+    }
     // register the pluto serializer (save/load data format)
     if (luaL_dostring(L_, PLUTO_LUA_SRC) != 0) {
         Log(kLogError, std::string("pluto registration failed: ") + lua_tostring(L_, -1));
@@ -840,6 +946,7 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
     sysvals_["status.controlskip"] = "0";
     sysvals_["status.alreadyread"] = "0";
     sysvals_["status.avoid"] = "0";
+    sysvals_["current_message_layer"] = "";
     sysvals_["clickskip"] = "0";
     sysvals_["automodewait"] = "0";
     sysvals_["bgmvol"] = "1000";
@@ -906,6 +1013,8 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
         {"convertEncoding", l_convertEncoding},
         {"restoreFontCache", l_noop},
         {"initNis", l_noop},
+        {"callOeAPI", l_noop},
+        {"callShellExecute", l_noop},
         {"createEmoteLayer", l_createEmoteLayer},
         {"getEmoteLayer", l_getEmoteLayer},
         {"getEmoteVersion", l_getEmoteVersion},
@@ -966,13 +1075,26 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
 LuaEngine::LuaEngine() = default;
 
 
+bool LuaEngine::IsManagedSysKey(const std::string &name) {
+    if (name.rfind("s.", 0) != 0) return false;
+    const std::string k = name.substr(2);
+    return k == "os" || k == "savepath" || k == "datapath" ||
+           k == "screen_width" || k == "screen_height" ||
+           k == "engineversion" || k == "savedataversion" || k == "llp64" ||
+           k == "windowstouch" || k == "windowsversion" || k == "windowsfeaturelevel" ||
+           k == "current_message_layer" ||
+           k.rfind("status.", 0) == 0;
+}
+
 // e:var(name) — script vars first, then engine system values (s.*), else ""
 std::string LuaEngine::ResolveValue(const std::string& value) const {
     if(value.empty() || value.front()!='$') return value;
     std::string result;
     const auto variable=[this](const std::string& name) {
-        const auto found=vars_.find(name);
-        if(found!=vars_.end()) return found->second;
+        if (!IsManagedSysKey(name)) {
+            const auto found=vars_.find(name);
+            if(found!=vars_.end()) return found->second;
+        }
         const auto key=name.compare(0,2,"s.")==0 ? name.substr(2) : name;
         const auto system=sysvals_.find(key);
         return system!=sysvals_.end() ? system->second : std::string("0");
@@ -1018,11 +1140,13 @@ void LuaEngine::ClearVarScopes() { var_scopes_.clear(); }
 int LuaEngine::l_var(lua_State *L) {
     LuaEngine *self = Self(L);
     const char *name = luaL_checkstring(L, 2);
-    auto it = self->vars_.find(name);
+    const std::string full(name);
+    const bool managed_sys = IsManagedSysKey(full);
+    auto it = managed_sys ? self->vars_.end() : self->vars_.find(full);
     if (it == self->vars_.end()) {
         // system values are stored bare ("engineversion"); the script queries
         // them with the "s." prefix ("s.engineversion")
-        std::string key(name);
+        std::string key(full);
         if (key.rfind("s.", 0) == 0) key.erase(0, 2);
         auto sit = self->sysvals_.find(key);
         Log(kLogDebug, std::string("e:var('") + name + "') -> sys " +
@@ -1033,7 +1157,6 @@ int LuaEngine::l_var(lua_State *L) {
         // `e:var("st.varistack.max") + 1`). Temporary/system/save scratch keys
         // (t.*, s.*, save.*) retain empty-string default, and an explicitly
         // stored empty value in vars_ always wins.
-        const std::string full(name);
         const bool empty_default = full.rfind("s.", 0) == 0 ||
                                    full.rfind("t.", 0) == 0 ||
                                    full.rfind("save.", 0) == 0;
@@ -1074,7 +1197,18 @@ int LuaEngine::l_isFileExists(lua_State *L) {
     PackManager *packs = static_cast<PackManager *>(lua_touserdata(L, -1));
     lua_pop(L, 1);
     const char *path = luaL_checkstring(L, 2);
-    bool exists=packs && packs->Exists(self->ResolvePackPath(path));
+    bool exists = false;
+    if (path) {
+        std::string low(path);
+        for (char &c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const size_t slash = low.find_last_of("/\\");
+        const std::string base = (slash == std::string::npos) ? low : low.substr(slash + 1);
+        if ((base == "iarsys64.dll" || base == "iarsys.dll") &&
+            self && bool(self->window_bridge_.set_window_size)) {
+            exists = true;
+        }
+    }
+    if (!exists) exists=packs && packs->Exists(self->ResolvePackPath(path));
     std::string save_path;
     if(!exists) {
         save_path=SavePath(self->save_dir_,path);std::error_code error;
@@ -1473,11 +1607,14 @@ int LuaEngine::l_lyevent(lua_State *L) {
     // rollover, rollout; dragin, drag, dragout) — key them by event type so
     // the slider's drag chain (dragin/dragX/dragout) and button click all
     // survive. Non-click tags only register if no entry exists yet for that type.
-    std::string ty;
-    for (const auto &kv : attrs)
+    std::string ty, mode;
+    for (const auto &kv : attrs) {
         if (kv.first == "type") ty = kv.second;
+        else if (kv.first == "mode") mode = kv.second;
+    }
     if (ty.empty()) ty = "click";
-    if (ty != "click" && self->lyevents_.count(id) &&
+    const bool mode_toggle = (mode == "enable" || mode == "disable");
+    if (!mode_toggle && ty != "click" && self->lyevents_.count(id) &&
         self->lyevents_.at(id).count(ty))
         return 0;
     self->StoreLyevent(id, attrs);
@@ -1541,11 +1678,33 @@ void LuaEngine::AdvanceByInput() {
     if (advanced_this_frame_) return;
     advanced_this_frame_ = true;
     if (auto_enabled_ && auto_stop_click_) { SetAutoMode(false); return; }
+    if (skip_enabled_) { SetSkipMode(false); return; }
     if (wait_accept_input_ && compositor_ && compositor_->FinishText(NowMs())) return;
-    if (wait_accept_input_) SetWaiting(false);
+    if (wait_accept_input_) {
+        if (compositor_ && timed_wait_ && compositor_->TransitionActive())
+            compositor_->FinishTransition();
+        SetWaiting(false);
+    }
 }
 
 void LuaEngine::DispatchFrameInput() {
+    // Poll role 14 (Ctrl-Skip): holds control_skip_active_ while any bound key
+    // is down and skip is allowed (respecting per-frame overrideKey masks from
+    // onEnterFrame, e.g. conf.ctrlskip == 0 or flg.ctrlstop).
+    bool want_ctrl_skip = false;
+    if (skip_allowed_ && video_wait_.empty()) {
+        const auto ctrl_role = key_roles_.find(14);
+        if (ctrl_role != key_roles_.end()) {
+            for (int key : ctrl_role->second) {
+                if (input_.Query(key, InputState::Down)) {
+                    want_ctrl_skip = true;
+                    break;
+                }
+            }
+        }
+    }
+    SetControlSkip(want_ctrl_skip);
+
     // A queued pointer tap is already a completed physical action. Layer hit
     // testing remains valid even when the script masks Decide to suppress the
     // separate CLICK key role (save/load screens use this while editing slots).
@@ -1620,12 +1779,12 @@ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
     }
     std::vector<std::pair<std::string, std::string>> attrs;
     if (id.empty() || !FindLayerEvent(id, "click", &attrs)) {
+        if (!allow_fallback) return;
         // No button under the pointer: clear the framework's active-button
         // cursor before routing the CLICK key. keyconfig only closes stateful
         // UI (e.g. the volume slider's mwmute branch) when `func` is nil, and
         // a stale cursor otherwise keeps the click bound to the last button.
         DoString("if btn then btn.cursor=nil end", "clear-btn-cursor");
-        if (!allow_fallback) return;
         if (onpush_.count(1)) { Log(kLogInfo, "click: fallback -> onpush key 1"); FireOnPush(1); }
         else { Log(kLogInfo, "click: fallback -> advance"); AdvanceByInput(); }
         return;
@@ -1638,7 +1797,47 @@ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
     // rollover so the framework can establish its button cursor. HoverMove
     // already delivered it for a hovered button; do not deactivate/reactivate
     // the same framework button a second time before its click handler runs.
-    if (id != hover_id_)
+    // However, if Lua's `btn.cursor` was cleared (e.g. HoverMove happened while
+    // a wait/transition blocked `btn_over`, or `init_adv_btn` rebuilt the dock
+    // underneath a stationary pointer), re-fire `over` so the first click
+    // activates the button instead of falling through to advance dialogue.
+    std::string clicked_key;
+    for (const auto &kv : attrs)
+        if (kv.first == "key") { clicked_key = kv.second; break; }
+    bool cursor_synced = (id == hover_id_);
+    if (cursor_synced && !clicked_key.empty()) {
+        lua_getglobal(L_, "btn");
+        if (lua_istable(L_, -1)) {
+            std::string grp;
+            lua_getfield(L_, -1, "name");
+            if (lua_isstring(L_, -1)) grp = lua_tostring(L_, -1);
+            lua_pop(L_, 1);
+            bool has_def = false;
+            if (!grp.empty()) {
+                lua_getfield(L_, -1, grp.c_str());
+                if (lua_istable(L_, -1)) {
+                    lua_getfield(L_, -1, "p");
+                    if (lua_istable(L_, -1)) {
+                        lua_getfield(L_, -1, clicked_key.c_str());
+                        has_def = lua_istable(L_, -1);
+                        lua_pop(L_, 1);
+                    }
+                    lua_pop(L_, 1);
+                }
+                lua_pop(L_, 1);
+            }
+            if (has_def) {
+                std::string cur_btn;
+                lua_getfield(L_, -1, "cursor");
+                if (lua_isstring(L_, -1)) cur_btn = lua_tostring(L_, -1);
+                lua_pop(L_, 1);
+                if (cur_btn != clicked_key) cursor_synced = false;
+            }
+        }
+        lua_pop(L_, 1);
+    }
+    if (!cursor_synced) {
+        bool fired_over = false;
         for (const auto &kv : attrs) {   // over (pressed phase)
             if (kv.first != "over" || kv.second.empty()) continue;
             // The new target may belong to another button group. Clear both
@@ -1647,7 +1846,20 @@ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
             DoString("if btn then btn.cursor=nil end; btn_cursor=nil",
                      "clear-stale-button-cursor");
             CallEvent(kv.second, attrs, false);
+            fired_over = true;
         }
+        if (!fired_over && !clicked_key.empty() && PushGlobalFn("btn_over", true)) {
+            lua_pop(L_, 1);
+            // Buttons defined as com="mark" (e.g. config label buttons) omit
+            // `over` on their lyevent registration; sync btn.cursor via
+            // btn_over so the subsequent click resolves its button definition.
+            DoString("if btn then btn.cursor=nil end; btn_cursor=nil",
+                     "clear-stale-button-cursor");
+            CallEvent("btn_over", attrs, true);
+            fired_over = true;
+        }
+        if (fired_over) hover_id_ = id;
+    }
     // Button dispatch follows the original kernel's two-step model:
     //   * if the ACTIVE button def carries `exec`, run it directly (covers
     //     title / language / save-slot buttons — the lyevent click attr);
@@ -1695,7 +1907,10 @@ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
         for (const auto &kv : attrs)     // cursor-sync (function = btn_clickex)
             if (kv.first == "function" && !kv.second.empty())
                 CallEvent(kv.second, attrs, true);
-        if (!self_contained && allow_fallback) FireOnPush(1);  // CLICK key → setonpush_calllua
+        if (!self_contained) {
+            if (allow_fallback) FireOnPush(1);  // CLICK key → setonpush_calllua
+            else DoString("if flg then flg.btnclick=nil end", "clear-masked-btnclick");
+        }
     }
     if (script_runner_) script_runner_->EndEvent(event);
 }
@@ -1728,19 +1943,22 @@ void LuaEngine::HoverMove(float x, float y) {
     for (const std::string &cand : compositor_->HitLayers(x, y))
         if (FindLayerEvent(cand, "rollover", nullptr)) { id = cand; break; }
     if (id == hover_id_) return;
-    auto fire = [&](const std::string &layer, const char *type, const char *alias) {
+    auto fire = [&](const std::string &layer, const char *type, const char *alias) -> bool {
         std::vector<std::pair<std::string, std::string>> attrs;
-        if (layer.empty() || !FindLayerEvent(layer, type, &attrs)) return;
+        if (layer.empty() || !FindLayerEvent(layer, type, &attrs)) return false;
+        if (!FilterEvent("lyevent", attrs)) return false;
         for (const auto &kv : attrs)
             if ((kv.first == "function" || kv.first == alias) && !kv.second.empty()) {
                 Log(kLogInfo, std::string("hover: ") + type + " " + layer + " -> " + kv.second);
                 CallEvent(kv.second, attrs, true);
-                break;
+                return true;
             }
+        return false;
     };
-    if (!hover_id_.empty()) fire(hover_id_, "rollout", "out");
-    hover_id_ = id;
-    if (!id.empty()) fire(id, "rollover", "over");
+    const std::string prev = hover_id_;
+    hover_id_.clear();
+    if (!prev.empty()) fire(prev, "rollout", "out");
+    if (!id.empty() && fire(id, "rollover", "over")) hover_id_ = id;
 }
 
 // key-1 down over a draggable layer: record the grab and fire dragin.
@@ -1749,6 +1967,9 @@ void LuaEngine::BeginDrag(float x, float y) {
         const std::string id = compositor_->HitLayer(x, y);
         const auto info = compositor_->GetLayerInfo(id);
         if (info.found && info.draggable) {
+            std::vector<std::pair<std::string, std::string>> attrs;
+            const bool has_dragin = FindLayerEvent(id, "dragin", &attrs);
+            if (has_dragin && !FilterEvent("lyevent", attrs)) return;
             drag_id_ = id;
             drag_moved_ = false;
             drag_origin_x_ = x; drag_origin_y_ = y;
@@ -1756,8 +1977,7 @@ void LuaEngine::BeginDrag(float x, float y) {
             Log(kLogInfo, "drag: begin " + id + " off=" +
                               std::to_string((int)info.left) + "," +
                               std::to_string((int)info.top));
-            std::vector<std::pair<std::string, std::string>> attrs;
-            if (FindLayerEvent(id, "dragin", &attrs))
+            if (has_dragin)
                 for (const auto &kv : attrs)
                     if (kv.first == "function" && !kv.second.empty()) {
                         CallEvent(kv.second, attrs, true);
@@ -1785,12 +2005,14 @@ void LuaEngine::DragMove(float x, float y) {
         if (ny < info.drag_t) ny = info.drag_t;
         else if (ny > info.drag_b) ny = info.drag_b;
     }
+    std::vector<std::pair<std::string, std::string>> attrs;
+    const bool has_drag = FindLayerEvent(drag_id_, "drag", &attrs);
+    if (has_drag && !FilterEvent("lyevent", attrs)) return;
     std::map<std::string, std::string> props;
     props["left"] = std::to_string((int)nx);
     props["top"] = std::to_string((int)ny);
     compositor_->SetProps(drag_id_, props);
-    std::vector<std::pair<std::string, std::string>> attrs;
-    if (FindLayerEvent(drag_id_, "drag", &attrs))
+    if (has_drag)
         for (const auto &kv : attrs)
             if (kv.first == "function" && !kv.second.empty()) {
                 CallEvent(kv.second, attrs, true);
@@ -1802,7 +2024,7 @@ void LuaEngine::DragMove(float x, float y) {
 void LuaEngine::EndDrag() {
     if (drag_id_.empty()) return;
     std::vector<std::pair<std::string, std::string>> attrs;
-    if (FindLayerEvent(drag_id_, "dragout", &attrs))
+    if (FindLayerEvent(drag_id_, "dragout", &attrs) && FilterEvent("lyevent", attrs))
         for (const auto &kv : attrs)
             if (kv.first == "function" && !kv.second.empty()) {
                 CallEvent(kv.second, attrs, true);
@@ -1912,6 +2134,7 @@ void LuaEngine::SetAutoMode(bool enabled) {
     if (enabled && !auto_allowed_) return;
     if (auto_enabled_ == enabled) return;
     auto_enabled_ = enabled;
+    vars_.erase("s.status.automode");
     sysvals_["status.automode"] = enabled ? "1" : "0";
     auto_timer_.Reset();
     const auto it = auto_events_.find(enabled ? "onautomodein" : "onautomodeout");
@@ -1924,10 +2147,32 @@ void LuaEngine::SetAutoMode(bool enabled) {
     if (script_runner_) script_runner_->EndEvent(token);
 }
 
+void LuaEngine::SetSkipMode(bool enabled) {
+    if (enabled && !skip_allowed_) return;
+    if (skip_enabled_ == enabled) return;
+    skip_enabled_ = enabled;
+    vars_.erase("s.status.commandskip");
+    sysvals_["status.commandskip"] = enabled ? "1" : "0";
+    FireNamedEvent(enabled ? "oncommandskipin" : "oncommandskipout");
+}
+
+void LuaEngine::SetControlSkip(bool active) {
+    if (active && !skip_allowed_) return;
+    if (control_skip_active_ == active) return;
+    control_skip_active_ = active;
+    vars_.erase("s.status.controlskip");
+    sysvals_["status.controlskip"] = active ? "1" : "0";
+    FireNamedEvent(active ? "oncontrolskipin" : "oncontrolskipout");
+}
+
 void LuaEngine::FireNamedEvent(const std::string &key) {
     const auto it = named_events_.find(key);
     if (it == named_events_.end()) return;
     const auto attrs = it->second; // callback can unregister itself
+    // Pass through eventFilter with the original "seton..." tag name so
+    // framework hooks (e.g. keyevent.lua's setoncontrolskipin/out returning 1)
+    // can handle the event in Lua without executing the fallback label jump.
+    if (!FilterEvent("set" + key, attrs)) return;
     std::map<std::string, std::string> values(attrs.begin(), attrs.end());
     const auto token = script_runner_ ? script_runner_->BeginEvent(*this) : 0;
     if (!values["function"].empty()) CallEvent(values["function"], attrs, false);
@@ -1950,8 +2195,8 @@ void LuaEngine::SetWaiting(bool w) {
     // flg.waitflag — the framework stayed in "wait" mode forever and every
     // later click was consumed as a dummy exclick (title buttons dead).
     if (waiting_ && !w) AnnounceWaitState(false);
-    if (!w) { se_wait_ = false; timed_wait_ = false; }
-    else if (!timed_wait_ && !se_wait_) wait_accept_input_ = true;
+    if (!w) { se_wait_ = false; timed_wait_ = false; text_wait_ = false; }
+    else if (!timed_wait_ && !text_wait_ && !se_wait_) wait_accept_input_ = true;
     waiting_ = w;
     if (w) AnnounceWaitState(true);
 }
@@ -1976,8 +2221,9 @@ void LuaEngine::AnnounceWaitState(bool in_wait) {
 
 LuaEngine::WaitState LuaEngine::SuspendWait() {
     WaitState state{waiting_, timed_wait_, wait_accept_input_, click_wait_announced_,
-                    se_wait_, transition_wait_, wait_se_key_, video_wait_, wait_until_, auto_timer_.Elapsed(NowMs())};
-    waiting_ = timed_wait_ = se_wait_ = transition_wait_ = click_wait_announced_ = false;
+                    se_wait_, transition_wait_, wait_se_key_, video_wait_, wait_until_,
+                    auto_timer_.Elapsed(NowMs()), text_wait_};
+    waiting_ = timed_wait_ = text_wait_ = se_wait_ = transition_wait_ = click_wait_announced_ = false;
     video_wait_.clear();
     auto_timer_.Reset();
     return state;
@@ -1986,6 +2232,7 @@ LuaEngine::WaitState LuaEngine::SuspendWait() {
 void LuaEngine::RestoreWait(const WaitState& state) {
     waiting_ = state.waiting;
     timed_wait_ = state.timed;
+    text_wait_ = state.text;
     wait_accept_input_ = state.accept_input;
     click_wait_announced_ = state.announced;
     se_wait_ = state.sound;
@@ -2000,6 +2247,14 @@ void LuaEngine::RestoreWait(const WaitState& state) {
 void LuaEngine::SetTimedWait(int ms, bool accept_input) {
     wait_until_ = ClockNow() + std::chrono::milliseconds(ms);
     timed_wait_ = true;
+    wait_accept_input_ = accept_input;
+    SetWaiting(true);
+}
+
+// [wait scenario=1] text-reveal wait: holds until PendingTextMs drains without
+// reporting a `time` reason (only `textTween`), so UI dock buttons remain live.
+void LuaEngine::SetTextWait(bool accept_input) {
+    text_wait_ = true;
     wait_accept_input_ = accept_input;
     SetWaiting(true);
 }
@@ -2019,22 +2274,45 @@ bool LuaEngine::IsWaiting() {
         SetWaiting(false);
         video_wait_.clear();
     }
-    if (timed_wait_ && ClockNow() >= wait_until_) {
-        // SetWaiting(false) announces OUT (reason {time} still readable),
-        // then clears timed_wait_ itself.
-        SetWaiting(false);
+    const bool skipping = SkipActive();
+    if (timed_wait_) {
+        if (ClockNow() >= wait_until_) {
+            // SetWaiting(false) announces OUT (reason {time} still readable),
+            // then clears timed_wait_ itself.
+            SetWaiting(false);
+        } else if (skipping && wait_accept_input_) {
+            if (compositor_) {
+                compositor_->FinishTransition();
+                compositor_->FinishText(NowMs());
+            }
+            SetWaiting(false);
+        }
     }
-    if (se_wait_ && (!sounds_ || !sounds_->IsPlaying(wait_se_key_))) {
+    if (text_wait_) {
+        if (!compositor_ || compositor_->PendingTextMs(NowMs()) <= 0) {
+            SetWaiting(false);
+        } else if (skipping && wait_accept_input_) {
+            compositor_->FinishText(NowMs());
+            SetWaiting(false);
+        }
+    }
+    if (se_wait_ && (!sounds_ || !sounds_->IsPlaying(wait_se_key_) ||
+                     (skipping && wait_accept_input_))) {
         // Same ordering: announce OUT with the {sound} reason intact.
         SetWaiting(false);
     }
-    if (waiting_ && !timed_wait_ && !se_wait_ && auto_enabled_) {
-        bool blocked = compositor_ && compositor_->PendingTextMs(NowMs()) > 0;
-        for (const auto& key : auto_sync_se_)
-            if (sounds_ && sounds_->IsPlaying(key)) { blocked = true; break; }
-        const auto delay = vars_.find("s.automodewait");
-        const double ms = delay == vars_.end() ? 1000 : std::atof(delay->second.c_str());
-        if (auto_timer_.Ready(NowMs(), ms, blocked)) SetWaiting(false);
+    if (waiting_ && !timed_wait_ && !text_wait_ && !se_wait_) {
+        if (skipping) {
+            if (compositor_) compositor_->FinishText(NowMs());
+            SetWaiting(false);
+        } else if (auto_enabled_) {
+            bool blocked = compositor_ && compositor_->PendingTextMs(NowMs()) > 0;
+            for (const auto& key : auto_sync_se_)
+                if (sounds_ && sounds_->IsPlaying(key)) { blocked = true; break; }
+            const auto delay = vars_.find("s.automodewait");
+            const double ms = delay == vars_.end() ? 1000 : std::atof(delay->second.c_str());
+            if (auto_timer_.Ready(NowMs(), ms, blocked)) SetWaiting(false);
+        }
     }
     // A click wait announced mid-print keeps the framework's flg.waitflag
     // set (keyClickStart sampled {textTween}); the tween finishing is not a
@@ -2075,13 +2353,17 @@ void LuaEngine::UpdateEmotes() {
 // `sesys_voiceend` etc. after seplay; fire each once its voice has ended.
 void LuaEngine::PollSoundFinish() {
     if (onsoundfinish_.empty()) return;
-    std::vector<std::pair<std::string, std::string>> due;
+    std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> due;
     for (const auto &kv : onsoundfinish_) {
         if (!sounds_ || !sounds_->IsPlaying(kv.first)) due.push_back(kv);
     }
     for (const auto &kv : due) {
         onsoundfinish_.erase(kv.first);
-        CallEvent(kv.second, {{"id", kv.first}}, true);
+        std::string fn;
+        for (const auto &attr : kv.second) {
+            if (attr.first == "function") { fn = attr.second; break; }
+        }
+        if (!fn.empty()) CallEvent(fn, kv.second, true);
     }
 }
 
@@ -2094,7 +2376,10 @@ void LuaEngine::SetSaveDir(const std::string &dir) {
     if (compositor_) compositor_->SetSaveDirectory(dir);
 }
 bool LuaEngine::SaveSystemData() {
-    VariableBank items;for(const auto& kv:vars_)if(kv.first.rfind("t.",0)!=0)items.insert(kv);
+    VariableBank items;
+    for(const auto& kv:vars_)
+        if(kv.first.rfind("t.",0)!=0 && !IsManagedSysKey(kv.first))
+            items.insert(kv);
     std::vector<uint8_t> bytes;const auto path=SavePath(save_dir_,"system.dat");
     if(!EncodeVariableBank(items,false,bytes) || !WriteSaveFile(path,bytes)) {
         Log(kLogError,"save: cannot write system bank "+path);return false;
@@ -2116,6 +2401,10 @@ void LuaEngine::LoadSystemData() {
             }
             native.erase("s.savepath");
             native.erase("s.datapath");
+            native.erase("s.current_message_layer");
+            native.erase("s.os");
+            native.erase("s.screen_width");
+            native.erase("s.screen_height");
             next=std::move(native);
             std::vector<uint8_t> bowg_bytes;
             const auto bowg_path=SavePath(save_dir_,"saveg.dat");
@@ -2141,6 +2430,10 @@ void LuaEngine::LoadSystemData() {
         next=std::move(globals.variables);
         // Read-line sets are decoded but not applied until native read/skip
         // tracking is implemented. The original BOWG remains untouched.
+    }
+    for(auto it=next.begin();it!=next.end();) {
+        if(IsManagedSysKey(it->first)) it=next.erase(it);
+        else ++it;
     }
     if(!ValidateBankGraphs(L_,next,error)) {Log(kLogError,"save: invalid global graph: "+error);return;}
     const bool repaired=RepairCompatibilitySaveDates(L_,next,save_dir_);
@@ -2187,17 +2480,45 @@ bool LuaEngine::SaveSnapshot(const std::string& file) {
     }
     if(script_runner_) checkpoint.flow=script_runner_->CaptureFlow();
     checkpoint.scopes=var_scopes_;
+    std::vector<std::string> ephemeral_roots;
+    ephemeral_roots.reserve(emotes_.size() + videos_.size());
+    for (const auto &entry : emotes_) ephemeral_roots.push_back(entry.first);
+    for (const auto &entry : videos_) ephemeral_roots.push_back(entry.first);
+    auto in_ephemeral = [&](const std::string &id) {
+        for (const auto &root : ephemeral_roots) {
+            if (!root.empty() &&
+                (id == root || (id.size() > root.size() && id[root.size()] == '.' &&
+                                id.compare(0, root.size(), root) == 0)))
+                return true;
+        }
+        return false;
+    };
     std::string error;
-    if(compositor_ && !compositor_->CaptureScene(checkpoint.scene,error)) {
+    if(compositor_ && !compositor_->CaptureScene(checkpoint.scene,error,ephemeral_roots)) {
         Log(kLogError,"save: unsupported scene state: "+error);return false;
     }
-    for(const auto& layer:lyevents_) for(const auto& event:layer.second) {
-        const auto& entry=event.second;
-        SavedCommand command{"lyevent",{entry.attrs.begin(),entry.attrs.end()}};
-        command.attrs["id"]=layer.first;
-        command.attrs["type"]=event.first;
-        command.attrs["mode"]=entry.enabled?"enable":"disable";
-        checkpoint.scene.push_back(std::move(command));
+    for(const auto& layer:lyevents_) {
+        if (in_ephemeral(layer.first)) continue;
+        for(const auto& event:layer.second) {
+            const auto& entry=event.second;
+            SavedCommand command{"lyevent",{entry.attrs.begin(),entry.attrs.end()}};
+            command.attrs["id"]=layer.first;
+            command.attrs["type"]=event.first;
+            command.attrs["mode"]=entry.enabled?"enable":"disable";
+            checkpoint.scene.push_back(std::move(command));
+        }
+    }
+    if (sounds_) {
+        std::string bgm_file;
+        bool bgm_loop = true;
+        int bgm_gain = 1000;
+        if (sounds_->GetPlayingChannelInfo("bgm", &bgm_file, &bgm_loop, &bgm_gain)) {
+            checkpoint.scene.push_back({"splay", {
+                {"file", bgm_file},
+                {"loop", bgm_loop ? "1" : "0"},
+                {"gain", std::to_string(bgm_gain)}
+            }});
+        }
     }
     std::vector<uint8_t> bytes;
     if(!EncodeCheckpointV2(checkpoint,bytes,error) || !WriteSaveFile(path,bytes)) {
@@ -2251,10 +2572,10 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
             if(prefix!="g." && prefix!="s." && prefix!="t.")vars_[v.first]=std::move(v.second);
         }
         advance(LoadPhase::RestoreData);
-        tag_queue_.clear();SuspendWait();SetAutoMode(false);
+        tag_queue_.clear();SuspendWait();SetAutoMode(false);SetSkipMode(false);SetControlSkip(false);
         save_image_={};
         videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
-        onsoundfinish_.clear();pending_click_=false;drag_id_.clear();lyevents_.clear();
+        onsoundfinish_.clear();pending_click_=false;drag_id_.clear();drag_moved_=false;hover_id_.clear();lyevents_.clear();
         if(script_runner_)script_runner_->DiscardFlow();
         ClearVarScopes();
         var_scopes_=checkpoint.scopes;
@@ -2265,8 +2586,12 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
         if(script_runner_ && !script_runner_->RestoreFlow(checkpoint.flow,error)) {
             Log(kLogError,"load: runner restore failed: "+error);return false;
         }
-        for(const auto& command:checkpoint.scene) if(command.name=="lyevent") {
-            StoreLyevent(command.attrs.at("id"),{command.attrs.begin(),command.attrs.end()});
+        for(const auto& command:checkpoint.scene) {
+            if(command.name=="lyevent") {
+                StoreLyevent(command.attrs.at("id"),{command.attrs.begin(),command.attrs.end()});
+            } else if(command.name=="splay" || command.name=="seplay") {
+                DispatchTag(command.name,{command.attrs.begin(),command.attrs.end()},false);
+            }
         }
         advance(LoadPhase::RebuildDerived);
         if(!CallEvent(handler->second,{{"file",file}},false)) return false;
@@ -2296,10 +2621,10 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
         if(prefix!="g." && prefix!="s." && prefix!="t.")vars_[v.first]=std::move(v.second);
     }
     advance(LoadPhase::RestoreData);
-    tag_queue_.clear();SuspendWait();SetAutoMode(false);
+    tag_queue_.clear();SuspendWait();SetAutoMode(false);SetSkipMode(false);SetControlSkip(false);
     save_image_={};
     videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
-    onsoundfinish_.clear();pending_click_=false;drag_id_.clear();lyevents_.clear();
+    onsoundfinish_.clear();pending_click_=false;drag_id_.clear();drag_moved_=false;hover_id_.clear();lyevents_.clear();
     if(script_runner_)script_runner_->DiscardFlow();
     ClearVarScopes();
     advance(LoadPhase::SnapshotScene);
@@ -2307,7 +2632,10 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
         const int w=compositor_->StageWidth(),h=compositor_->StageHeight();
         compositor_->ReleaseGl();compositor_->Init(w,h);
         for(const auto& c:snapshot.layers)
-            DispatchTag(c.name,{c.attrs.begin(),c.attrs.end()});
+            DispatchTag(c.name,{c.attrs.begin(),c.attrs.end()},false);
+    }
+    if(snapshot.has_bgm && !snapshot.bgm.name.empty()) {
+        DispatchTag(snapshot.bgm.name,{snapshot.bgm.attrs.begin(),snapshot.bgm.attrs.end()},false);
     }
     advance(LoadPhase::RebuildDerived);
     if(!CallEvent(handler->second,{{"file",file}},false)) return false;
@@ -2389,9 +2717,16 @@ int LuaEngine::l_getFrameNumber(lua_State *L) {
 
 int LuaEngine::l_getTouchPoint(lua_State *L) {
     LuaEngine *self = Self(L);
-    lua_pushnumber(L, self ? self->mouse_x_ : 0);
-    lua_pushnumber(L, self ? self->mouse_y_ : 0);
-    return 2;
+    lua_newtable(L);
+    if (self && self->touch_count_ > 0) {
+        lua_newtable(L);
+        lua_pushnumber(L, self->mouse_x_);
+        lua_setfield(L, -2, "x");
+        lua_pushnumber(L, self->mouse_y_);
+        lua_setfield(L, -2, "y");
+        lua_rawseti(L, -2, 1);
+    }
+    return 1;
 }
 
 int LuaEngine::l_setFlickSensitivity(lua_State *L) {

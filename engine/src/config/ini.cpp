@@ -18,7 +18,7 @@ bool Ini::Parse(const std::string &bytes) {
     order_.clear();
     current_.clear();
 
-    size_t pos = 0;
+    size_t pos = (bytes.size() >= 3 && bytes.compare(0, 3, "\xEF\xBB\xBF") == 0) ? 3 : 0;
     while (pos <= bytes.size()) {
         size_t eol = bytes.find('\n', pos);
         if (eol == std::string::npos) eol = bytes.size();

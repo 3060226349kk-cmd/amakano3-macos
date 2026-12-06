@@ -11,11 +11,13 @@
 #pragma once
 #include "render/glyph_atlas.h"
 #include "render/layer_shader.h"
+#include "render/rft_font.h"
 #include "save/native_save.h"
 #include "util/snapshot_image.h"
 #include "util/text.h"
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -67,29 +69,45 @@ struct Layer {
     bool draggable = false;
     float drag_l = 0, drag_t = 0, drag_r = 0, drag_b = 0;
     bool has_dragarea = false;
+    int clickable_threshold = 0;
+    std::vector<uint8_t> alpha_mask;
     std::string text;
     std::vector<TextGlyph> glyphs;
     std::vector<TextTween> text_in;
     // End-of-text pen in texture space (where the next character would go),
     // recorded by SetText. [glyph homing=1] parks the click-wait glyph here.
     float text_pen_x = 0, text_pen_y = 0;
+    // Actual rendered content bounding box (tight line width, not expanded by
+    // wrapWidth) for get_message_layer_width / get_message_layer_height.
+    int text_content_w = 0, text_content_h = 0;
     // Optional warped triangle list (interleaved x,y,u,v in layer-local
     // pixels); when non-empty the layer is drawn as triangles instead of a quad
     // (E-mote per-icon mesh warp).
     std::vector<float> mesh;
     // Semantic sources retained for ARCV v2 reconstruction (never GL handles).
     std::string source_file;
+    bool has_solid_color = false;
+    uint32_t solid_color = 0; // ARGB 0xAARRGGBB
+    int solid_w = 0, solid_h = 0;
     float text_size = 0;
     uint32_t text_color = 0;
     float text_wrap_width = 0;
+    std::string text_font;
     std::map<std::string, std::string> text_style;
     std::vector<TextRuby> text_ruby;
+    std::vector<TextSpan> text_spans;
 };
 
 class Compositor {
 public:
     void Init(int stage_w, int stage_h);   // stage resolution from system.ini
     void Shutdown();
+    // Optional backing FBO resolution override (0,0 = match logical stage).
+    // Keeps logical stage_w_/stage_h_ (and u_screen) unchanged so 4K-authored
+    // scripts render into a 1080p backing FBO with zero coordinate clipping.
+    void SetRenderResolution(int width, int height);
+    int RenderWidth() const { return render_w_ > 0 ? render_w_ : stage_w_; }
+    int RenderHeight() const { return render_h_ > 0 ? render_h_ : stage_h_; }
 
     // Tag handlers (called from the Lua bridge on the engine thread).
     void SetPackManager(PackManager *packs) { packs_ = packs; }
@@ -100,6 +118,7 @@ public:
     void SetWordparts(const std::string& parts);
     void SetIndentRules(const std::string& pair, int range, bool nest);
     bool LoadImage(const std::string &id, const std::string &file);
+    bool LoadSolidColor(const std::string &id, uint32_t argb, int width, int height);
     bool LoadShader(const std::string& id, const std::string& file);
     // [lyrename id=… to=…] — move a layer's state to a new id.
     bool RenameLayer(const std::string& id, const std::string& to);
@@ -107,7 +126,11 @@ public:
     // Capture the retained stage without redrawing the save/menu overlays.
     bool Snapshot(SnapshotImage& output) const;
     // ARCV v2 semantic scene capture; validation never mutates the compositor.
+    // The 3-arg overload skips runtime-managed ephemeral subtrees (e.g. active
+    // E-mote/video players that onLoad rebuilds from Lua script state).
     bool CaptureScene(std::vector<SavedCommand>&, std::string&) const;
+    bool CaptureScene(std::vector<SavedCommand>&, std::string&,
+                      const std::vector<std::string>& ephemeral_roots) const;
     bool ValidateScene(const std::vector<SavedCommand>&, std::string&) const;
     bool RestoreScene(const std::vector<SavedCommand>&, std::string&);
     void SetProps(const std::string &id, const std::map<std::string, std::string> &attrs);
@@ -153,7 +176,9 @@ public:
     bool SetText(const std::string &id, const std::string &text, float size,
                  uint32_t color, float wrapWidth = 0,
                  const std::map<std::string, std::string>& style = {},
-                 const std::vector<TextRuby>& ruby = {});
+                 const std::vector<TextRuby>& ruby = {},
+                 const std::vector<TextSpan>& spans = {});
+    bool GetMessageLayerMetrics(const std::string& id, int& content_w, int& content_h) const;
     void SetTextTween(const std::string& id, const std::map<std::string, std::string>& attrs);
     void SetMessageLayered(const std::string& id, bool layered);
     // [glyph homing=1] — move the glyph layer so its origin sits at the
@@ -189,6 +214,11 @@ public:
     // Present hook: the engine thread binds this to Renderer::Present so a
     // [flip] tag both draws and swaps. Without it, Draw only renders GL.
     void SetPresent(std::function<void()> cb) { present_cb_ = std::move(cb); }
+    // Optional notification fired when a `delete=1` tween removes a layer in
+    // Update(), so LuaEngine can drop dependent registries for that subtree.
+    void SetAutoDeleteCallback(std::function<void(const std::string &)> cb) {
+        auto_delete_cb_ = std::move(cb);
+    }
 
     // Drop GL resources (context is going away on window loss). Layer state is
     // discarded; a re-boot re-creates everything through the tags.
@@ -316,6 +346,11 @@ public:
         const double remain = trans_start_ms_ + trans_time_ms_ - now_ms;
         return remain > 0 ? remain : 0;
     }
+    void FinishTransition() {
+        if (!trans_active_) return;
+        trans_active_ = false;
+        ++revision_;
+    }
 
 private:
     friend struct CompositorOrderRegression;
@@ -398,11 +433,15 @@ private:
         bool started = false;
         int repeat = 0;          // extra traversals; -1 repeats indefinitely
         bool yoyo = false;       // alternate traversal direction
+        bool delete_on_done = false; // [lytween delete=1]: remove layer on completion
         double Duration() const;
         float FinalValue() const;
     };
 
     bool InitGl();
+    void PurgeLayerAnimations(const std::string &id);
+    void BindScreenVbo();
+    void UploadStreamVbo(const float *data, size_t count);
     bool ContainsPoint(const Layer& layer, float x, float y) const;
     uint32_t CreateTexture(const uint8_t *pixels, int w, int h);
     void DrawTransitionOverlay();
@@ -421,7 +460,9 @@ private:
     void DropGlyphGl();
 
     int stage_w_ = 1280, stage_h_ = 720;
+    int render_w_ = 0, render_h_ = 0;
     LayerShaders shaders_;
+    std::map<std::string, std::string> shader_files_;
     std::string save_directory_;
     struct MaskTexture {uint32_t texture=0;int width=0,height=0;};
     std::map<std::string,MaskTexture> masks_;
@@ -458,6 +499,7 @@ private:
         double total_ms = 0;
         std::string active_file;
         int active_index = -1;
+        bool ended = false;
     };
     std::map<std::string, AnimeState> anime_;
     void AdvanceAnime(double now_ms, bool *changed);
@@ -469,17 +511,37 @@ private:
     uint32_t trans_rule_tex_ = 0;
     uint32_t last_frame_tex_ = 0;   // copy of the last composited frame
     uint32_t scene_fbo_ = 0, scene_tex_ = 0; // retained scene, independent of swap buffers
+    uint32_t screen_vbo_ = 0;
+    int screen_vbo_w_ = 0, screen_vbo_h_ = 0;
+    uint32_t stream_vbo_ = 0;
     bool trans_have_frame_ = false;
     std::vector<Layer> layers_;   // draw order = vector order
     PackManager *packs_ = nullptr;
     std::function<void()> present_cb_;
+    std::function<void(const std::string &)> auto_delete_cb_;
     std::set<std::string> dumped_;   // one-shot rect dump
 
-    // font state (stbtt_fontinfo is heap-pimpl'd to keep this header lean)
-    std::vector<uint8_t> font_data_;
+    // font state (stbtt_fontinfo is heap-pimpl'd to keep this header lean).
+    // Multiple TTF faces are kept resident with distinct face_ids so switching
+    // between UI fonts (e.g. savedate font06 vs savetitle font11) never wipes
+    // GlyphAtlas pages still referenced by existing text layers.
+    struct CachedTtf {
+        uint32_t face_id = 0;
+        std::vector<uint8_t> data;
+        void *info = nullptr;
+    };
+    std::map<std::string, CachedTtf> ttf_fonts_;
     std::string font_path_;
     void *font_info_ = nullptr;
+    uint32_t font_face_id_ = 0;
     bool font_ready_ = false;
+    struct CachedRft {
+        uint32_t face_id = 0;
+        std::unique_ptr<RftFont> font;
+    };
+    std::map<std::string, CachedRft> rft_fonts_;
+    uint32_t next_face_id_ = 1;
+    const CachedRft *LoadRftFont(const std::string &face, int requested_size);
 
     // persistent glyph cache (see glyph_atlas.h): rasterized cells survive
     // SetText calls; the compositor owns page textures + upload generations.

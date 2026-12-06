@@ -93,6 +93,20 @@ bool DecodeNativeSave(const std::vector<uint8_t>& file,NativeSave& out,std::stri
         for(auto& entry:a.Commands(26))
             for(auto& command:entry.second)next.layers.push_back(std::move(command));
         next.text=a.Commands(24);
+        const auto& root_fields=a.objects.at(0);
+        if(root_fields.count(28)) {
+            auto f28=a.Field(0,28,a.directory);
+            bool has_bgm=false;
+            if(f28.end-f28.pos==1)has_bgm=f28.data[f28.pos++]!=0;
+            else has_bgm=f28.U32()!=0;
+            f28.End();
+            if(has_bgm && root_fields.count(29)) {
+                auto f29=a.Field(0,29,a.directory);
+                next.bgm=f29.Command();
+                f29.End();
+                next.has_bgm=true;
+            }
+        }
         out=std::move(next);error.clear();return true;
     }catch(const std::exception& e){error=e.what();return false;}
 }

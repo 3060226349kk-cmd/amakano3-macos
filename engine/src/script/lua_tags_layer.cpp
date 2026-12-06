@@ -12,11 +12,34 @@
 #include "render/video_player.h"
 #include "render/stb_image.h"
 #include "log/logger.h"
+#include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
 namespace artc {
+namespace {
+bool ParseArtemisColor(const std::string &raw, uint32_t *out) {
+    std::string s = raw;
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
+                          (s.front() == '\'' && s.back() == '\'')))
+        s = s.substr(1, s.size() - 2);
+    if (s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0) s.erase(0, 2);
+    else if (!s.empty() && s.front() == '#') s.erase(0, 1);
+    if (s.empty() || s.size() > 8) return false;
+    for (char c : s) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+    }
+    const uint32_t v = static_cast<uint32_t>(std::strtoul(s.c_str(), nullptr, 16));
+    // 8 hex digits carry explicit AARRGGBB (e.g. 0x00000000, 0x00ffffff, 0xff000000).
+    // 6-or-fewer hex digits specify RGB with opaque alpha (e.g. 0xffffff in flash()).
+    *out = (s.size() > 6) ? v : (0xFF000000u | (v & 0x00FFFFFFu));
+    return true;
+}
+} // namespace
 
 bool LuaEngine::TagLyrenameRaw(lua_State *L) {
     lua_getfield(L, 2, "id");
@@ -44,7 +67,9 @@ bool LuaEngine::TagLyEvent(const std::string &tag, TagAttrs &m) {
     // lost the save/load screen's dragout handler: a thumbnail drag then
     // never re-enabled the buttons it disabled at drag start.
     const std::string ty = m.count("type") && !m["type"].empty() ? m["type"] : "click";
-    if (ty != "click" && lyevents_.count(m["id"]) &&
+    const std::string mode = m.count("mode") ? m["mode"] : "";
+    const bool mode_toggle = (mode == "enable" || mode == "disable");
+    if (!mode_toggle && ty != "click" && lyevents_.count(m["id"]) &&
         lyevents_.at(m["id"]).count(ty))
         return true;
     StoreLyevent(m["id"], {m.begin(), m.end()});
@@ -52,12 +77,32 @@ bool LuaEngine::TagLyEvent(const std::string &tag, TagAttrs &m) {
 }
 
 bool LuaEngine::TagLyCreate(const std::string &tag, TagAttrs &m) {
-    if (!compositor_ || !m.count("id") || !m.count("file")) return false;
-    if (packs_) {
-        compositor_->SetPackManager(packs_);
-        compositor_->LoadImage(m["id"], ResolvePackPath(m["file"]));
+    if (!compositor_ || !m.count("id") || m["id"].empty()) return false;
+    const auto file = m.find("file");
+    if (file != m.end() && !file->second.empty()) {
+        if (packs_) {
+            compositor_->SetPackManager(packs_);
+            compositor_->LoadImage(m["id"], ResolvePackPath(file->second));
+        }
+        return true;
     }
-    return true;
+    const auto color = m.find("color");
+    if (color != m.end() && !color->second.empty()) {
+        uint32_t argb = 0;
+        if (!ParseArtemisColor(color->second, &argb)) {
+            Log(kLogWarn, "lyc: invalid color '" + color->second + "' on " + m["id"]);
+            return true;
+        }
+        int w = m.count("width") ? std::atoi(m["width"].c_str())
+                                 : (m.count("w") ? std::atoi(m["w"].c_str()) : compositor_->StageWidth());
+        int h = m.count("height") ? std::atoi(m["height"].c_str())
+                                  : (m.count("h") ? std::atoi(m["h"].c_str()) : compositor_->StageHeight());
+        if (w <= 0) w = compositor_->StageWidth();
+        if (h <= 0) h = compositor_->StageHeight();
+        compositor_->LoadSolidColor(m["id"], argb, w, h);
+        return true;
+    }
+    return false;
 }
 
 bool LuaEngine::TagLyProp(const std::string &tag, TagAttrs &m) {
@@ -94,25 +139,19 @@ bool LuaEngine::TagLyTweenDel(const std::string &tag, TagAttrs &m) {
     return true;
 }
 
-bool LuaEngine::TagLyDel(const std::string &tag, TagAttrs &m) {
-    if (!compositor_ || !m.count("id")) return false;
-    compositor_->DeleteLayer(m["id"]);
-    // Drop click handlers of the deleted subtree (like the title
-    // button group "500"): otherwise stale buttons registered via
-    // lyevent keep receiving hit-test hits inside the story.
-    const std::string lid = m["id"];
+void LuaEngine::CleanupDeletedLayerState(const std::string &lid) {
     const std::string pre = lid + ".";
-    for(auto it=videos_.begin();it!=videos_.end();) {
-        if(it->first==lid || it->first.compare(0,pre.size(),pre)==0) it=videos_.erase(it);
+    for (auto it = videos_.begin(); it != videos_.end();) {
+        if (it->first == lid || it->first.compare(0, pre.size(), pre) == 0) it = videos_.erase(it);
         else ++it;
     }
     // E-mote players own their scene subtree; dropping the registry
     // entry alone would let the next frame re-create its layers under
     // a deleted parent.
-    for(auto it=emotes_.begin();it!=emotes_.end();) {
-        if(it->first==lid || it->first.compare(0,pre.size(),pre)==0) {
-            it->second->RemoveLayers(*compositor_,it->first);
-            it=emotes_.erase(it);
+    for (auto it = emotes_.begin(); it != emotes_.end();) {
+        if (it->first == lid || it->first.compare(0, pre.size(), pre) == 0) {
+            if (compositor_) it->second->RemoveLayers(*compositor_, it->first);
+            it = emotes_.erase(it);
         } else ++it;
     }
     for (auto it = msg_text_.begin(); it != msg_text_.end();) {
@@ -127,6 +166,18 @@ bool LuaEngine::TagLyDel(const std::string &tag, TagAttrs &m) {
         else
             ++it;
     }
+    if (hover_id_ == lid || hover_id_.compare(0, pre.size(), pre) == 0)
+        hover_id_.clear();
+    if (drag_id_ == lid || drag_id_.compare(0, pre.size(), pre) == 0) {
+        drag_id_.clear();
+        drag_moved_ = false;
+    }
+}
+
+bool LuaEngine::TagLyDel(const std::string &tag, TagAttrs &m) {
+    if (!compositor_ || !m.count("id")) return false;
+    compositor_->DeleteLayer(m["id"]);
+    CleanupDeletedLayerState(m["id"]);
     return true;
 }
 
@@ -139,11 +190,11 @@ bool LuaEngine::TagFlip(const std::string &tag, TagAttrs &m) {
 // [trans] — retain the previous scene and start its transition.
 bool LuaEngine::TagTrans(const std::string &tag, TagAttrs &m) {
     if (!compositor_) return false;
-    transition_wait_ = true;
     // KrKr2-Next: crossfade from the last presented frame. type=1 is
     // a plain fade; rule= names an 8-bit rule image in the pack.
     int time = 0;
     if (m.count("time")) time = std::atoi(m["time"].c_str());
+    bool started = false;
     if (time > 0) {
         std::vector<uint8_t> rule;
         int rw = 0, rh = 0;
@@ -165,8 +216,11 @@ bool LuaEngine::TagTrans(const std::string &tag, TagAttrs &m) {
         }
         int vague = 0;
         if (m.count("vague")) vague = std::atoi(m["vague"].c_str());
-        compositor_->BeginTransition(NowMs(), time, rule, rw, rh, vague);
+        started = compositor_->BeginTransition(NowMs(), time, rule, rw, rh, vague);
+    } else {
+        compositor_->FinishTransition();
     }
+    transition_wait_ = started;
     return true;
 }
 
@@ -201,8 +255,12 @@ bool LuaEngine::TagUiTrans(const std::string &tag, TagAttrs &m) {
     if (!compositor_) return false;
     const std::string t = m.count("time") ? m["time"] : (m.count("0") ? m["0"] : "500");
     const int time = std::atoi(t.c_str());
-    transition_wait_ = true;
-    if (time > 0) compositor_->BeginTransition(NowMs(), time, {}, 0, 0, 0);
+    if (time > 0) {
+        transition_wait_ = compositor_->BeginTransition(NowMs(), time, {}, 0, 0, 0);
+    } else {
+        compositor_->FinishTransition();
+        transition_wait_ = false;
+    }
     return true;
 }
 

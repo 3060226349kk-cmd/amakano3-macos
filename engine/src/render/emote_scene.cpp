@@ -1071,7 +1071,7 @@ void Validate(const EmoteModel& model,const std::string& chara,const std::string
                     if(!images.count(key)) {EmoteImage image;std::string error;
                         if(!model.Image(key.first,key.second,image,error,&atlases))throw std::runtime_error(error);
                         size_t bytes=image.rgba.size();for(const auto& old:images)bytes+=old.second.rgba.size();
-                        if(bytes>128*1024*1024)throw std::runtime_error("E-mote decoded images exceed memory limit");
+                        if(bytes>kEmoteSceneImageBudgetBytes)throw std::runtime_error("E-mote decoded images exceed memory limit");
                         images.emplace(std::move(key),std::move(image));}
                 } else if(src.rfind("motion/",0)==0) {
                     const auto path=Path(src,"motion/");Validate(model,path.first,path.second,active,removed,images,count,level+1,combinators,cache_bytes,atlases);
@@ -1096,7 +1096,7 @@ void Validate(const EmoteModel& model,const std::string& chara,const std::string
                         if(!images.count(key)) {EmoteImage image;std::string error;
                             if(!model.Image(key.first,key.second,image,error,&atlases))throw std::runtime_error(error);
                             size_t bytes=image.rgba.size();for(const auto& old:images)bytes+=old.second.rgba.size();
-                            if(bytes>128*1024*1024)throw std::runtime_error("E-mote decoded images exceed memory limit");
+                            if(bytes>kEmoteSceneImageBudgetBytes)throw std::runtime_error("E-mote decoded images exceed memory limit");
                             images.emplace(std::move(key),std::move(image));}
                     }
                 }
@@ -1473,14 +1473,22 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
         if(!l.source.empty()) {
             const auto image_key=std::make_pair(l.source,l.icon);const auto& image=images_.at(image_key);
             const auto part=key+".000000";current.insert(part);
+            const int upload_w=image.pixel_width>0?image.pixel_width:image.width;
+            const int upload_h=image.pixel_height>0?image.pixel_height:image.height;
             if(installed_[part]!=image_key || !c.GetLayerInfo(part).found) {
-                if(!c.SetPixels(part,image.rgba.data(),image.width,image.height)){error="E-mote texture upload failed";return false;}
+                if(!c.SetPixels(part,image.rgba.data(),upload_w,upload_h)){error="E-mote texture upload failed";return false;}
                 installed_[part]=image_key;
             }
             std::map<std::string,std::string> part_props;
             // Hiding authored art must not hide its transform container or
             // descendants. Keep the same part and texture for the next render.
             part_props["visible"]=HideIcon(hidden_icons,l.source,l.icon)?"0":"1";
+            // Keep logical icon size on the quad even when uploading a HiDPI
+            // (`resolution > 1`) texture so affine placement, origins, masks
+            // and hit tests stay in 1x motion coordinates while sampling full
+            // physical resolution across 0..1 UVs.
+            part_props["w"]=std::to_string(image.width);
+            part_props["h"]=std::to_string(image.height);
             {
                 // The icon lives at offset (-icon.origin, -content.origin) in
                 // the node's local space; the node's absolute affine places it.
@@ -1732,9 +1740,14 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
                 const double ly=(-m.b*dx+m.a*dy)/det;
                 const auto& original=image->second;
                 // Check fractional coordinates before truncation: -0.5 is
-                // outside the source image, not texel zero.
-                const bool inside=lx>=0 && ly>=0 && lx<original.width && ly<original.height;
-                const uint8_t* texel=inside?&original.rgba[(size_t(ly)*original.width+size_t(lx))*4]:nullptr;
+                // outside the source image, not texel zero. Scale logical icon
+                // coordinates into the physical HiDPI crop when resolution > 1.
+                const int pw=original.pixel_width>0?original.pixel_width:original.width;
+                const int ph=original.pixel_height>0?original.pixel_height:original.height;
+                const bool inside=lx>=0 && ly>=0 && lx<original.width && ly<original.height && pw>0 && ph>0;
+                const size_t tx=inside?std::min(size_t(pw-1),size_t(lx*double(pw)/double(original.width))):0;
+                const size_t ty=inside?std::min(size_t(ph-1),size_t(ly*double(ph)/double(original.height))):0;
+                const uint8_t* texel=inside?&original.rgba[(ty*size_t(pw)+tx)*4]:nullptr;
                 if(!mesh && (!texel || texel[3]==0))return;
                 ++count;
                 report+=" | candidate="+part+" label='"+l.label+"' source="+l.source+"/"+l.icon;

@@ -15,8 +15,10 @@
 #include "script/asb_parser.h"
 #include "script/iet_interpreter.h"
 #include "util/byteutil.h"
+#include "util/save_storage.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -120,10 +122,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         const std::string dest = out_path.empty() ? NormalizePackName(name) : out_path;
-        FILE *fp = std::fopen(dest.c_str(), "wb");
-        if (!fp) return 1;
-        std::fwrite(out.data(), 1, out.size(), fp);
-        std::fclose(fp);
+        if (!WriteSaveFile(dest, out)) return 1;
         std::printf("extracted %zu B -> %s\n", out.size(), dest.c_str());
         return 0;
     }
@@ -208,7 +207,11 @@ int main(int argc, char **argv) {
         // Headless assembly (no GL): EngineContext owns the graph; audio tags
         // no-op on this path exactly as the old host stub did.
         auto ctx = std::make_unique<artc::EngineContext>();
-        if (!ctx->Open(pack, os_name, key)) return 1;
+        const char *save_override = std::getenv("ARTC_SAVE_DIR");
+        const bool opened = (save_override && *save_override)
+            ? ctx->Open(pack, os_name, key, std::string(save_override))
+            : ctx->Open(pack, os_name, key);
+        if (!opened) return 1;
         if (!ctx->Start(/*with_compositor=*/false)) return 1;
         std::printf("packs loaded: %zu\n", ctx->packs().Packs().size());
         std::string err;

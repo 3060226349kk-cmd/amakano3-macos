@@ -69,7 +69,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ "$FORCE" == "1" ]]; then
-  rm -f "$CKPT_DIR"/*.done
+  find "$CKPT_DIR" -maxdepth 1 -name '*.done' ! -name '01_ffmpeg.done' -delete
 elif [[ "$FROM_STAGE" -gt 0 ]]; then
   for s in 00_env 01_ffmpeg 02_ctest 03_angle_audit 04_build_app 05_verify; do
     num="${s%%_*}"

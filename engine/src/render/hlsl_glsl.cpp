@@ -1,5 +1,6 @@
 #include "render/hlsl_glsl.h"
 
+#include <map>
 #include <regex>
 #include <set>
 
@@ -150,19 +151,23 @@ std::string PromoteTopLevelUniforms(const std::string &src) {
     return out;
 }
 
-// Expand HLSL-style scalar-to-vec4 assignments (`fore = 0.0;` -> `fore = vec4(0.0);`).
+// Expand HLSL-style scalar-to-vec2/3/4 assignments (`fore = 0.0f;` -> `fore = vec4(0.0);`).
 std::string ExpandScalarVec4Assigns(const std::string &src) {
-    static const std::regex vec4_decl(R"(\bvec4\s+([A-Za-z_]\w*)\b)");
-    std::set<std::string> names;
-    for (std::sregex_iterator it(src.begin(), src.end(), vec4_decl), end; it != end; ++it) {
-        names.insert((*it)[1].str());
+    static const std::regex vec_decl(R"(\b(vec[234])\s+([A-Za-z_]\w*)\b)");
+    std::map<std::string, std::string> vec_vars;
+    for (std::sregex_iterator it(src.begin(), src.end(), vec_decl), end; it != end; ++it) {
+        vec_vars[(*it)[2].str()] = (*it)[1].str();
     }
     std::string out = src;
-    for (const auto &name : names) {
+    for (const auto &kv : vec_vars) {
         const std::regex assign_re(
-            "\\b" + name + R"(\s*=\s*([+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?f?)\s*;)");
-        out = std::regex_replace(out, assign_re, name + " = vec4($1);");
+            "\\b" + kv.first + R"(\s*=\s*([+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)[fF]?\s*;)");
+        out = std::regex_replace(out, assign_re, kv.first + " = " + kv.second + "($1);");
     }
+    // Strip remaining HLSL float literal suffixes (e.g. `0.5f`, `1.0F`) which are
+    // invalid in GLSL ES 1.00.
+    static const std::regex float_suffix_re(R"((\b\d+\.\d*|\.\d+|\b\d+[eE][+-]?\d+)[fF]\b)");
+    out = std::regex_replace(out, float_suffix_re, "$1");
     return out;
 }
 
@@ -310,6 +315,28 @@ std::string TranslateHlslToGlsl(const std::string &source) {
 
     // 7) Expand HLSL scalar-to-vec4 assignments (`fore = 0.0;` -> `fore = vec4(0.0);`).
     s = ExpandScalarVec4Assigns(s);
+
+    // 8) GLSL ES rejects implicit int->float conversion in binary `*` / `/`
+    //    expressions (e.g. D3D9 blur shaders: `width * i`, `height * -i`).
+    //    Cast int variables to float(...) whenever multiplied/divided with a
+    //    declared scalar float variable.
+    {
+        static const std::regex float_decl(R"(\bfloat\s+([A-Za-z_]\w*)\s*[;=,])");
+        static const std::regex int_decl(R"(\bint\s+([A-Za-z_]\w*)\b)");
+        std::set<std::string> float_vars, int_vars;
+        for (std::sregex_iterator it(s.begin(), s.end(), float_decl), end; it != end; ++it)
+            float_vars.insert((*it)[1].str());
+        for (std::sregex_iterator it(s.begin(), s.end(), int_decl), end; it != end; ++it)
+            int_vars.insert((*it)[1].str());
+        for (const auto &fv : float_vars) {
+            for (const auto &iv : int_vars) {
+                const std::regex lhs_re("\\b(" + fv + R"()\s*([*/])\s*([+-]?)\s*\b()" + iv + R"()\b)");
+                s = std::regex_replace(s, lhs_re, "$1 $2 $3float($4)");
+                const std::regex rhs_re(R"(\b()" + iv + R"()\b\s*([*/])\s*\b()" + fv + R"()\b)");
+                s = std::regex_replace(s, rhs_re, "float($1) $2 $3");
+            }
+        }
+    }
 
     return s;
 }

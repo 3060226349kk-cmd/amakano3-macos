@@ -12,6 +12,8 @@ struct NativeSave {
     std::map<std::string,std::string> variables;
     std::vector<SavedCommand> layers;
     std::map<std::string,std::vector<SavedCommand>> text;
+    bool has_bgm = false;
+    SavedCommand bgm;
 };
 struct NativeGlobals {
     std::map<std::string,std::string> variables;

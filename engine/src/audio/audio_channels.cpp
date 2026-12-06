@@ -23,6 +23,7 @@ bool AudioChannels::Play(const std::string& channel, const std::string& file,
     v.gain = {now, double(time), float(time > 0 ? 0 : gain), float(gain)};
     voices_[key] = v;
     current_[channel] = key;
+    meta_[channel] = {file, loop, gain};
     Update(now);
     return true;
 }
@@ -42,7 +43,10 @@ void AudioChannels::Stop(const std::string& channel, int time, double now) {
             ++it;
         }
     }
-    if (time <= 0) current_.erase(channel);
+    if (time <= 0) {
+        current_.erase(channel);
+        meta_.erase(channel);
+    }
 }
 
 void AudioChannels::Fade(const std::string& channel, int gain, int time, double now) {
@@ -51,7 +55,9 @@ void AudioChannels::Fade(const std::string& channel, int gain, int time, double 
     auto v = voices_.find(c->second);
     if (v == voices_.end() || v->second.stopping) return;
     auto& ramp = v->second.gain;
-    ramp = {now, double(std::max(time, 0)), ramp.At(now), float(std::clamp(gain, 0, 1000))};
+    const int clamped_gain = std::clamp(gain, 0, 1000);
+    ramp = {now, double(std::max(time, 0)), ramp.At(now), float(clamped_gain)};
+    if (auto m = meta_.find(channel); m != meta_.end()) m->second.gain = clamped_gain;
     Update(now);
 }
 
@@ -70,13 +76,39 @@ bool AudioChannels::IsPlaying(const std::string& channel) const {
     return it != current_.end() && output_.IsPlaying(it->second);
 }
 
+bool AudioChannels::GetPlayingChannelInfo(const std::string& channel, std::string* file,
+                                          bool* loop, int* gain) const {
+    const auto c = current_.find(channel);
+    if (c == current_.end() || !output_.IsPlaying(c->second)) return false;
+    const auto v = voices_.find(c->second);
+    if (v != voices_.end() && v->second.stopping) return false;
+    const auto m = meta_.find(channel);
+    if (m == meta_.end() || m->second.file.empty()) return false;
+    if (file) *file = m->second.file;
+    if (loop) *loop = m->second.loop;
+    if (gain) *gain = m->second.gain;
+    return true;
+}
+
+size_t AudioChannels::ActiveVoiceCount(const std::string& channel) const {
+    size_t count = 0;
+    for (const auto& kv : voices_) {
+        if (!channel.empty() && kv.second.channel != channel) continue;
+        if (output_.IsPlaying(kv.first)) ++count;
+    }
+    return count;
+}
+
 void AudioChannels::Update(double now) {
     for (auto it = voices_.begin(); it != voices_.end();) {
         auto& v = it->second;
         if ((v.stopping && v.gain.Done(now)) || !output_.IsPlaying(it->first)) {
             output_.Stop(it->first); // retire system renderer and decoded data
             const auto c = current_.find(v.channel);
-            if (c != current_.end() && c->second == it->first) current_.erase(c);
+            if (c != current_.end() && c->second == it->first) {
+                current_.erase(c);
+                meta_.erase(v.channel);
+            }
             it = voices_.erase(it);
             continue;
         }
@@ -91,6 +123,7 @@ void AudioChannels::Update(double now) {
 void AudioChannels::Reset() {
     voices_.clear();
     current_.clear();
+    meta_.clear();
 }
 
 } // namespace artc

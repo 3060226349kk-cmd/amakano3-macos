@@ -6,6 +6,7 @@
 // the tag handlers (var substr / explode / base64 / urlencode tags).
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,19 @@ namespace artc {
 struct TextRuby {
     size_t start = 0, length = 0; // UTF-8 byte range in the base text
     std::string text;
+};
+
+// Inline [font ...]...[/font] override span: applies a different face (such
+// as an .rft gaiji raster font), size, color, or outline/shadow to a UTF-8
+// byte range without changing the surrounding paragraph's base font.
+struct TextSpan {
+    size_t start = 0, length = 0;
+    std::string face;
+    float size = 0;
+    int outline = -1;
+    int shadow = -1;
+    bool has_color = false;
+    uint32_t color = 0xFFFFFF;
 };
 
 // Number of UTF-8 code points in `s`.

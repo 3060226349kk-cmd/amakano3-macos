@@ -208,6 +208,36 @@ int main() {
              "*finish\n[calllua function=\"cleanup_debug_replay\"]\n[return]\n"},
             {"debug_long.iet", debug_long_script},
             {"debug_loop.iet", "*start\n[jump label=\"start\"]\n"},
+            {"exskip_stop.iet",
+             "*start\n[stop 0=\"exskip\"]\n[calllua function=\"after_exskip_stop\"]\n[stop]\n"
+             "*resumed\n[calllua function=\"resumed_after_exskip\"]\n[stop]\n"},
+            {"cond_flow.iet",
+             "*start\n"
+             "[call cond=\"0\" label=\"bad_sub\"]\n"
+             "[call cond=\"1\" label=\"good_sub\"]\n"
+             "[jump cond=\"0\" label=\"bad\"]\n"
+             "[jump cond=\"1\" label=\"good\"]\n"
+             "[calllua function=\"hit_dead\"]\n[stop]\n"
+             "*bad_sub\n[calllua function=\"hit_bad_sub\"]\n[return]\n"
+             "*good_sub\n[calllua function=\"hit_good_sub\"]\n[return]\n"
+             "*bad\n[calllua function=\"hit_bad\"]\n[stop]\n"
+             "*good\n[calllua function=\"hit_good\"]\n[stop]\n"},
+            {"quickjump_flow.iet",
+             "*start\n"
+             "[@]\n"
+             "[calllua function=\"dead_after_wait\"]\n"
+             "[stop]\n"
+             "*main_blj\n"
+             "[calllua function=\"hit_main_blj\"]\n"
+             "[@]\n"
+             "[stop]\n"},
+            {"quickjump_ui.iet",
+             "*menu\n"
+             "[calllua function=\"run_quickjump_unwind\"]\n"
+             "[stop]\n"
+             "*xtarget\n"
+             "[calllua function=\"hit_xtarget\"]\n"
+             "[stop]\n"},
         });
         std::ofstream out(pack_path, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char *>(bytes.data()), (std::streamsize)bytes.size());
@@ -821,6 +851,175 @@ int main() {
                   runner.CurrentFile() == file && runner.CurrentIndex() == pc &&
                   runner.Size() == size,
               "failed synchronous call preserves the caller cursor, stack and wait");
+    }
+
+    // ---- 16) attributed [stop 0="exskip"] consults tagFilter and stops debugSkip ----
+    {
+        artc::LuaEngine lua;
+        Check(lua.Init(&packs, ini, "windows", 1280, 720), "lua init (exskip stop)");
+        artc::AsbRunner runner;
+        runner.SetPackSource(&packs);
+        runner.SetLuaEngine(&lua);
+        lua.SetScriptRunner(&runner);
+        lua.SetJumpHandler([&](const std::string &file, const std::string &label) {
+            runner.Jump(file, label);
+        });
+        lua.SetCallHandler([&](const std::string &file, const std::string &label) {
+            runner.Call(file, label);
+        });
+        Check(lua.DoString(R"(
+            exskip_state = nil
+            after_count = 0
+            exskip_end_count = 0
+            resumed_count = 0
+            function after_exskip_stop() after_count = after_count + 1 end
+            function resumed_after_exskip() resumed_count = resumed_count + 1 end
+            function on_exskip_end()
+                if exskip_state == 2 then
+                    exskip_end_count = exskip_end_count + 1
+                    exskip_state = nil
+                    e:tag{'jump', file='exskip_stop.iet', label='resumed'}
+                end
+            end
+            e:setEventHandler{onDebugSkipOut='on_exskip_end'}
+            e:setTagFilter({
+                stop = function(eng, p)
+                    if p['0'] == 'exskip' then
+                        if exskip_state then exskip_state = 2; return 0
+                        else return 1 end
+                    end
+                    return 0
+                end
+            })
+        )", "exskip stop probes"), "install exskip stop tagFilter");
+
+        // Normal play (exskip_state == nil): filter returns 1 -> continues past [stop 0="exskip"].
+        Check(runner.Jump("exskip_stop.iet", "start"), "load exskip_stop (normal)");
+        Run(runner, lua, 10);
+        Check(lua.DoString("assert(after_count == 1 and exskip_end_count == 0)", "normal pass-through"),
+              "tagFilter returning 1 lets [stop 0=exskip] pass through without halting");
+
+        // Fast-skip (debugSkip{index=99999}): filter sets exskip_state=2 and returns 0 ->
+        // runner halts, terminates debugSkip, fires onDebugSkipOut, and jumps cleanly to *resumed.
+        Check(runner.Jump("exskip_stop.iet", "start"), "load exskip_stop (debugSkip)");
+        Check(lua.DoString("exskip_state = true; e:debugSkip{index=99999}", "arm exskip"),
+              "arm exskip debugSkip");
+        runner.ExecuteLine(lua);
+        Check(!runner.DebugSkipActive() && !runner.Halted() && runner.StackFiles().size() == 1,
+              "exskip [stop 0=exskip] ends debugSkip and lets onDebugSkipOut jump cleanly");
+        Run(runner, lua, 10);
+        Check(lua.DoString("assert(after_count == 1 and exskip_end_count == 1 and resumed_count == 1)",
+                           "exskip stopped cleanly"),
+              "debugSkip halts on [stop 0=exskip], runs onDebugSkipOut, and executes resumed label");
+    }
+
+    // ---- 17) native [jump] and [call] consult tagFilter before transferring control ----
+    {
+        artc::LuaEngine lua;
+        Check(lua.Init(&packs, ini, "windows", 1280, 720), "lua init (filtered jump/call)");
+        artc::AsbRunner runner;
+        runner.SetPackSource(&packs);
+        runner.SetLuaEngine(&lua);
+        lua.SetScriptRunner(&runner);
+        lua.SetJumpHandler([&](const std::string &file, const std::string &label) {
+            runner.Jump(file, label);
+        });
+        lua.SetCallHandler([&](const std::string &file, const std::string &label) {
+            runner.Call(file, label);
+        });
+        Check(lua.DoString(R"(
+            bad_count = 0
+            bad_sub_count = 0
+            good_sub_count = 0
+            good_count = 0
+            dead_count = 0
+            function hit_bad() bad_count = bad_count + 1 end
+            function hit_bad_sub() bad_sub_count = bad_sub_count + 1 end
+            function hit_good_sub() good_sub_count = good_sub_count + 1 end
+            function hit_good() good_count = good_count + 1 end
+            function hit_dead() dead_count = dead_count + 1 end
+            tags = {
+                jump = function(eng, param)
+                    if param.cond == '0' then return 1 end
+                    if param.cond == '1' then return 0 end
+                    return 0
+                end,
+                call = function(eng, param)
+                    if param.cond == '0' then return 1 end
+                    if param.cond == '1' then return 0 end
+                    return 0
+                end,
+            }
+            e:setTagFilter(tags)
+        )", "filtered jump/call probes"), "install jump/call tagFilter");
+        Check(runner.Jump("cond_flow.iet", "start"), "load cond_flow.iet");
+        Run(runner, lua, 30);
+        Check(runner.Halted(), "cond_flow halts on good branch stop");
+        Check(lua.DoString(
+                  "assert(bad_sub_count == 0 and good_sub_count == 1 and "
+                  "bad_count == 0 and good_count == 1 and dead_count == 0)",
+                  "verify filtered jump/call"),
+              "AsbRunner consults tagFilter on [jump] and [call], skipping cond=0 and taking cond=1");
+    }
+
+    // ---- 18) ResetStack [return] + [jump] clears restored wait (Save/Load & Backlog Jump) ----
+    {
+        artc::LuaEngine lua;
+        Check(lua.Init(&packs, ini, "windows", 1280, 720), "lua init (quickjump unwind)");
+        artc::AsbRunner runner;
+        runner.SetPackSource(&packs);
+        runner.SetLuaEngine(&lua);
+        lua.SetScriptRunner(&runner);
+        lua.SetJumpHandler([&](const std::string &file, const std::string &label) {
+            runner.Jump(file, label);
+        });
+        lua.SetCallHandler([&](const std::string &file, const std::string &label) {
+            runner.Call(file, label);
+        });
+        Check(lua.DoString(R"(
+            blj_count = 0
+            xtarget_count = 0
+            dead_wait_count = 0
+            function dead_after_wait() dead_wait_count = dead_wait_count + 1 end
+            function hit_main_blj() blj_count = blj_count + 1 end
+            function hit_xtarget() xtarget_count = xtarget_count + 1 end
+            function run_quickjump_unwind()
+                local ss = e:getScriptStack()
+                for i = 1, #ss - 1 do
+                    e:tag{'return'}
+                end
+                e:tag{'jump', file='quickjump_flow.iet', label='main_blj'}
+            end
+        )", "quickjump unwind probes"), "install quickjump unwind probes");
+
+        // Park story on [@], open UI via Call (saving click-wait in frame), then unwind + same-file jump.
+        Check(runner.Jump("quickjump_flow.iet", "start"), "load quickjump_flow");
+        runner.ExecuteLine(lua);
+        runner.ExecuteLine(lua);
+        Check(lua.IsWaiting(), "story parked at [@] before UI call");
+        Check(runner.Call("quickjump_ui.iet", "menu"), "call quickjump_ui menu");
+        Check(!lua.IsWaiting(), "UI call suspends caller click-wait into frame");
+        // Execute *menu -> [calllua function="run_quickjump_unwind"]: pops back to quickjump_flow
+        // (restoring waiting=true) and immediately jumps to *main_blj.
+        runner.ExecuteLine(lua);
+        runner.ExecuteLine(lua);
+        Check(!lua.IsWaiting(), "same-file jump after Return clears stale restored click-wait");
+        for (int f = 0; f < 8 && !lua.IsWaiting() && !runner.Halted(); ++f) {
+            runner.ExecuteLine(lua);
+        }
+        Check(lua.IsWaiting(), "main_blj parks cleanly on its own [@]");
+        Check(lua.DoString("assert(blj_count == 1 and dead_wait_count == 0)",
+                           "verify main_blj executed"),
+              "quickjump *main_blj executes immediately under wait-gated host without black-screen freeze");
+
+        // Also verify cross-file jump clears an active wait while failed jump preserves it.
+        Check(!runner.Jump("missing_target.iet", "nowhere") && lua.IsWaiting(),
+              "failed cross-file jump preserves active wait");
+        Check(runner.Jump("quickjump_ui.iet", "xtarget") && !lua.IsWaiting(),
+              "successful cross-file jump clears active wait");
+        Run(runner, lua, 8);
+        Check(lua.DoString("assert(xtarget_count == 1)", "verify cross-file jump target ran"),
+              "cross-file jump target executes cleanly after clearing prior wait");
     }
 
     fs::remove_all(dir);

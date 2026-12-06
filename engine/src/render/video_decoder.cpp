@@ -115,16 +115,28 @@ struct Track {
                 if(status!=AVERROR_EOF) DecodeError("read packet",status);
                 draining=true;
                 if(avcodec_send_packet(codec,nullptr)<0) { ended=true; return false; }
+            } else if(packet->size<=0) {
+                // Theora encodes "repeat the previous frame" as a zero-length
+                // packet; libavcodec rejects an empty non-flush packet with
+                // EINVAL. Skip it: the previous frame stays up until the next pts.
+                continue;
             } else {
                 const int sent=avcodec_send_packet(codec,packet);
-                if(sent<0) { ended=true; return DecodeError("send packet",sent); }
+                if(sent<0 && sent!=AVERROR(EAGAIN)) {
+                    // Like the ffmpeg CLI, survive isolated corrupt packets
+                    // instead of ending the clip; give up on a broken stream.
+                    if(++bad_packets>32) { ended=true; return DecodeError("send packet",sent); }
+                    continue;
+                }
+                bad_packets=0;
             }
         }
     }
+    int bad_packets=0;
     bool Rewind() {
         const int64_t start=format->streams[stream]->start_time;
         if(av_seek_frame(format,stream,start==AV_NOPTS_VALUE ? 0 : start,AVSEEK_FLAG_BACKWARD)<0) return false;
-        avcodec_flush_buffers(codec); av_packet_unref(packet); draining=ended=false;
+        avcodec_flush_buffers(codec); av_packet_unref(packet); draining=ended=false; bad_packets=0;
         return true;
     }
     double Duration() const {

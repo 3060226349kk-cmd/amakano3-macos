@@ -283,17 +283,27 @@ bool EmoteModel::Image(const std::string& source,const std::string& icon,EmoteIm
         if(tex_w<1 || tex_h<1 || tex_w>16384 || tex_h>16384 ||
            tex_w!=std::floor(tex_w) || tex_h!=std::floor(tex_h) || tex_w*tex_h>268435456)
             throw std::runtime_error("invalid E-mote texture size");
-        double left=0,top=0,crop_w=tex_w,crop_h=tex_h;
+        double left=0,top=0,logical_w=tex_w,logical_h=tex_h,crop_w=tex_w,crop_h=tex_h;
         if(atlas) {
             left=Number(image.At("left"));top=Number(image.At("top"));
-            crop_w=Number(image.At("width"));crop_h=Number(image.At("height"));
-            if(left<0 || top<0 || crop_w<1 || crop_h<1 ||
+            logical_w=Number(image.At("width"));logical_h=Number(image.At("height"));
+            double resolution=1;
+            const auto& res_val=image.At("resolution");
+            if(res_val.type!=PsbValue::Null)resolution=Number(res_val);
+            if(!std::isfinite(resolution) || resolution<=0)
+                throw std::runtime_error("invalid E-mote atlas crop");
+            crop_w=logical_w*resolution;crop_h=logical_h*resolution;
+            if(left<0 || top<0 || logical_w<1 || logical_h<1 ||
+               crop_w<1 || crop_h<1 ||
                left!=std::floor(left) || top!=std::floor(top) ||
+               logical_w!=std::floor(logical_w) || logical_h!=std::floor(logical_h) ||
                crop_w!=std::floor(crop_w) || crop_h!=std::floor(crop_h) ||
                left+crop_w>tex_w || top+crop_h>tex_h)
                 throw std::runtime_error("invalid E-mote atlas crop");
         }
-        EmoteImage result;result.width=int(crop_w);result.height=int(crop_h);
+        EmoteImage result;
+        result.width=int(logical_w);result.height=int(logical_h);
+        result.pixel_width=int(crop_w);result.pixel_height=int(crop_h);
         result.origin_x=Number(image.At("originX"));result.origin_y=Number(image.At("originY"));
         // A mip chain appends levels after level 0; only level 0 is read. The
         // flag comes from the icon, so it can differ between icons of one atlas.

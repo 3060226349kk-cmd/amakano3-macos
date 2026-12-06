@@ -56,12 +56,12 @@ GAME_DIR="/path/to/AMAKANO3" ./build_app.sh
 - 初回は FFmpeg とエンジン本体の静的ビルドを行うため数分かかります。2 回目以降は `stage/` のキャッシュを再利用します。
 - オプション：
   - `./build_app.sh --rebuild-native`：エンジン本体とシェルを最初から再ビルド
-  - `./build_app.sh --with-tests`：38 個の回帰テスト、ANGLE Metal オフスクリーン回帰テスト、および実ゲームアーカイブのシェーダー・全 132 個の E-mote `.psb` モデル・4K 動画デコード監査を実行
+  - `./build_app.sh --with-tests`：39 個の回帰テスト、ANGLE Metal オフスクリーン回帰テスト、および実ゲームアーカイブのシェーダー・全 132 個の E-mote `.psb` モデル・4K 動画デコード監査を実行
 - `GAME_DIR` を指定すると `Amakano3.exe` から高解像度アイコンを抽出します。未指定でも代替アイコンでビルドでき、初回起動時にゲームフォルダを選択できます。
 
 ## 実行
 
-- 初回起動時、`~/Projects/AMAKANO3` にゲームが見つからなければフォルダ選択ダイアログが開きます（選択後は記憶されます）。
+- 初回起動時、`~/Projects/Gal/Amakano3/game` にゲームが見つからなければフォルダ選択ダイアログが開きます（選択後は記憶されます）。
 - セーブ・設定・バックアップ・ログ：`~/Library/Application Support/Amakano3/`。
 - ProMotion（120Hz）ディスプレイではデフォルトで 60fps に固定されます。
 - ショートカット：フルスクリーン切替（`⌃⌘F`）、ロスレススクリーンショット（`⌘S`、`~/Pictures/甜蜜女友3/` に保存）、ゲーム内操作は原作の `MANUAL` 画面に準拠（左クリック/Enter/`Z`、右クリック/`Space`/`Esc`、ホイール・トラックパッドスクロール、`Ctrl` スキップ、`F1`–`F11`）。
@@ -70,9 +70,9 @@ GAME_DIR="/path/to/AMAKANO3" ./build_app.sh
 
 最初のコミットは `SIRENA-Core/artemis-compat` の `f5b0c73`（スクリーンショットと CI 設定を除く）を無改変で取り込んだものです。以降のコミットが本移植の変更点です：
 
-- `host/` を追加：macOS ネイティブ AppKit + ANGLE Metal シェル `AmakanoApp.mm`、実アセット監査ツール `audit_amakano3_assets.cpp`
-- `build_app.sh`・`scripts/` を追加：ANGLE 抽出、FFmpeg 7.1.1 静的ビルド、チェックポイント再開対応パイプライン
-- `engine/` の変更：`.xp3` オーバーレイリーダー、`.pfs.000`–`.999` 走査、16384 テクスチャ＆4K E-mote アトラス対応、D3D9 FX / スカラー初期化シェーダー変換、`e:var` 初期値の原作互換修正、全 CG 白リスト解放など
+- `host/` を追加：macOS ネイティブ AppKit + ANGLE Metal シェル `AmakanoApp.mm`、実アセット監査ツール `audit_amakano3_assets.cpp`（オフスクリーン Metal Pbuffer 検証、バックグラウンド/モーダル時の一時停止、ゲーム内フルスクリーン・最小化同期、`SIGTERM`/`⌘Q` 終了時セーブフラッシュ、UTF-8 半角幅境界での安全な名前入力切り詰めを含む）
+- `build_app.sh`・`scripts/` を追加：ANGLE 抽出、FFmpeg 7.1.1 静的ビルド、ソースツリー SHA 鮮度検証、チェックポイント再開対応パイプライン
+- `engine/` の変更：`.xp3` オーバーレイリーダー、`.pfs.000`–`.999` 走査、16384 テクスチャ＆4K E-mote アトラス対応、論理ステージ 4K 維持のまま 1080p FBO 縮小描画、D3D9 FX / スカラー初期化シェーダー変換、サンドボックス化された `[file command="delete"]`、0 バイト Theora 繰り返しパケット耐性＆`_m.ogv` アルファマスク合成、RFT3 外字フォント対応、`AsbRunner::Jump` 待機状態クリア、`clickablethreshold` 透過判定、アトミックセーブと CoreAudio 復帰、`e:var` 初期値の原作互換修正、全 CG 白リスト解放など
 
 全差分の確認：`git diff $(git rev-list --max-parents=0 HEAD) HEAD`
 

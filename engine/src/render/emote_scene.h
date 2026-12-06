@@ -6,7 +6,9 @@
 
 namespace artc {
 // Engine safety limits, not PSB/SDK format limits. Document bytes, decoded
-// images (128 MiB), parse scratch and compositor-owned copies are separate.
+// images (512 MiB — accommodates 4K resolution=2 multi-atlas desktop models),
+// parse scratch and compositor-owned copies are separate.
+constexpr size_t kEmoteSceneImageBudgetBytes=512*1024*1024;
 constexpr size_t kEmoteSceneCombinatorCacheBytes=64*1024*1024;
 constexpr size_t kEmoteSceneOutputBytes=64*1024*1024;
 class Compositor;

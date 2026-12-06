@@ -11,6 +11,7 @@
 #include "render/compositor.h"
 #include "render/emote_player.h"
 #include "log/logger.h"
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -19,6 +20,8 @@
 #include <iostream>
 #include <map>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #if defined(ARTC_HAS_GLES)
 #include <EGL/egl.h>
@@ -47,6 +50,77 @@ public:
         std::abort();
     }
 };
+
+template <typename WB>
+static void ConfigureTestWindowBridge(WB &wb, bool &fs_state, int &resized_w, int &resized_h) {
+    (void)fs_state;
+    (void)resized_w;
+    (void)resized_h;
+
+    using IsFsFn = decltype(wb.is_fullscreen);
+    if constexpr (std::is_assignable_v<IsFsFn &, bool (*)()>) {
+        wb.is_fullscreen = [&]() -> bool { return fs_state; };
+    }
+
+    using SetFsFn = decltype(wb.set_fullscreen);
+    if constexpr (std::is_assignable_v<SetFsFn &, bool (*)(bool)>) {
+        wb.set_fullscreen = [&](bool full) -> bool {
+            fs_state = full;
+            return true;
+        };
+    } else if constexpr (std::is_assignable_v<SetFsFn &, void (*)()>) {
+        wb.set_fullscreen = [&]() { fs_state = !fs_state; };
+    }
+
+    using SetSizeFn = decltype(wb.set_window_size);
+    if constexpr (std::is_assignable_v<SetSizeFn &, bool (*)(int, int)>) {
+        wb.set_window_size = [&](int w, int h) -> bool {
+            resized_w = w;
+            resized_h = h;
+            return true;
+        };
+    }
+
+    using DesktopFn = decltype(wb.get_desktop_size);
+    if constexpr (std::is_assignable_v<DesktopFn &, std::pair<int, int> (*)()>) {
+        wb.get_desktop_size = []() -> std::pair<int, int> { return {2560, 1440}; };
+    } else if constexpr (std::is_assignable_v<DesktopFn &, bool (*)(int *, int *)>) {
+        wb.get_desktop_size = [](int *w, int *h) -> bool {
+            if (w) *w = 2560;
+            if (h) *h = 1440;
+            return true;
+        };
+    } else if constexpr (std::is_assignable_v<DesktopFn &, bool (*)(int &, int &)>) {
+        wb.get_desktop_size = [](int &w, int &h) -> bool {
+            w = 2560;
+            h = 1440;
+            return true;
+        };
+    } else if constexpr (std::is_assignable_v<DesktopFn &, std::array<int, 4> (*)()>) {
+        wb.get_desktop_size = []() -> std::array<int, 4> { return {0, 0, 2560, 1440}; };
+    } else if constexpr (std::is_assignable_v<DesktopFn &, bool (*)(int *, int *, int *, int *)>) {
+        wb.get_desktop_size = [](int *x, int *y, int *w, int *h) -> bool {
+            if (x) *x = 0;
+            if (y) *y = 0;
+            if (w) *w = 2560;
+            if (h) *h = 1440;
+            return true;
+        };
+    } else if constexpr (std::is_assignable_v<DesktopFn &, bool (*)(int &, int &, int &, int &)>) {
+        wb.get_desktop_size = [](int &x, int &y, int &w, int &h) -> bool {
+            x = 0;
+            y = 0;
+            w = 2560;
+            h = 1440;
+            return true;
+        };
+    } else if constexpr (std::is_assignable_v<DesktopFn &, std::string (*)()>) {
+        wb.get_desktop_size = []() -> std::string { return "0,0,2560,1440"; };
+    }
+
+    (void)wb.minimize;
+    (void)wb.get_window_rect;
+}
 
 static void EmoteProxyLifetimeRegression(artc::PackManager& packs, const artc::Ini& ini) {
     artc::Compositor compositor;
@@ -546,9 +620,9 @@ int main(int argc, char** argv) {
         barriers.DispatchTag("wt", {});
         Check(!barriers.IsWaiting(), "wt ignores infinite decoration");
         animations.AddTween("barrier", {{"alpha","255,0"},{"time","60000"}}, barriers.NowMs());
-        barriers.DispatchTag("wait", {{"scenario","1"},{"input","0"}});
-        Check(barriers.IsWaiting(), "scenario wait still blocks on a long finite tween");
-        barriers.SetWaiting(false);
+        barriers.DispatchTag("wait", {{"scenario","1"},{"input","1"}});
+        Check(!barriers.IsWaiting(),
+              "scenario wait waits only for text reveal and ignores background CG pans");
         barriers.DispatchTag("wt", {});
         Check(barriers.IsWaiting(), "wt still blocks on a long finite tween");
         barriers.SetWaiting(false);
@@ -2046,6 +2120,337 @@ int main(int argc, char** argv) {
               "unsupported save preserves old slot bytes");
         scene.DeleteLayer("video");
         std::filesystem::remove_all(slot_dir);
+    }
+    // Skip mode, Ctrl-Skip (role 14 + eventFilter), text-only scenario wait,
+    // and DispatchClick cursor resync after a wait/menu clears btn.cursor.
+    {
+        artc::Compositor skip_comp;
+        skip_comp.Init(1280, 720);
+        artc::LuaEngine skip_lua;
+        Check(skip_lua.Init(&packs, ini, "windows", 1280, 720, &skip_comp), "skip engine init");
+        Check(skip_lua.DoString(R"(
+            skip_in, skip_out = 0, 0
+            ctrl_in, ctrl_out, ctrl_fallback = 0, 0, 0
+            function on_cmd_skip_in() skip_in = skip_in + 1 end
+            function on_cmd_skip_out() skip_out = skip_out + 1 end
+            function on_ctrl_fallback() ctrl_fallback = ctrl_fallback + 1 end
+            e:tag{'setoncommandskipin', ['function']='on_cmd_skip_in'}
+            e:tag{'setoncommandskipout', ['function']='on_cmd_skip_out'}
+            e:tag{'setoncontrolskipin', ['function']='on_ctrl_fallback', label='last'}
+            e:tag{'setoncontrolskipout', ['function']='on_ctrl_fallback', label='last'}
+            e:setEventFilter(function(eng, kind, p)
+                if kind == 'setoncontrolskipin' then ctrl_in = ctrl_in + 1 return 1 end
+                if kind == 'setoncontrolskipout' then ctrl_out = ctrl_out + 1 return 1 end
+                return 0
+            end)
+            e:tag{'skip', allow=0}
+            e:tag{'exec', command='skip', mode=1}
+            assert(e:var('s.status.commandskip') == '0')
+            e:tag{'skip', allow=1, unread=1}
+            e:tag{'exec', command='skip', mode=1}
+            assert(e:var('s.status.commandskip') == '1' and skip_in == 1)
+        )", "skip setup"), "skip permission, exec command=skip, and commandskipin");
+        Check(skip_lua.SkipActive(), "SkipActive true while command skip enabled");
+        skip_lua.SetWaiting(true);
+        Check(!skip_lua.IsWaiting(), "command skip releases plain click wait");
+        Check(skip_comp.BeginTransition(skip_lua.NowMs(), 5000, {}, 0, 0, 0), "start skippable transition");
+        skip_lua.SetTimedWait(5000, true);
+        Check(!skip_lua.IsWaiting() && !skip_comp.TransitionActive(),
+              "command skip releases input=1 timed wait and finishes transition");
+        skip_lua.SetTimedWait(5000, false);
+        Check(skip_lua.IsWaiting(), "command skip respects input=0 pacing wait");
+        skip_lua.SetWaiting(false);
+        skip_lua.NotifyScriptStop();
+        Check(!skip_lua.SkipActive() &&
+              skip_lua.DoString("assert(e:var('s.status.commandskip') == '0' and skip_out == 1)",
+                                "skip stop"),
+              "script stop cancels command skip and fires commandskipout once");
+
+        // Ctrl-Skip via keyconfig role=14: passes through eventFilter returning 1
+        // without invoking the fallback handler, and skips click waits while held.
+        Check(skip_lua.DoString("e:tag{'keyconfig', role='14', keys='17'}", "bind ctrl skip"),
+              "bind role 14 to key 17");
+        skip_lua.PushKeyDown(17);
+        skip_lua.RunEnterFrame();
+        Check(skip_lua.SkipActive() &&
+              skip_lua.DoString("assert(e:var('s.status.controlskip') == '1' and ctrl_in == 1 and ctrl_fallback == 0)",
+                                "ctrl skip in"),
+              "holding role 14 activates controlskip through eventFilter");
+        skip_lua.SetWaiting(true);
+        Check(!skip_lua.IsWaiting(), "controlskip releases click waits");
+        skip_lua.EndFrame();
+        skip_lua.PushKeyUp(17);
+        skip_lua.RunEnterFrame();
+        Check(!skip_lua.SkipActive() &&
+              skip_lua.DoString("assert(e:var('s.status.controlskip') == '0' and ctrl_out == 1 and ctrl_fallback == 0)",
+                                "ctrl skip out"),
+              "releasing role 14 clears controlskip through eventFilter");
+        skip_lua.EndFrame();
+
+        // Text-only wait never advertises `time` in getScriptWaitReason().
+        skip_lua.SetTextWait(true);
+        Check(skip_lua.DoString("local r = e:getScriptWaitReason(); assert(r.time == nil)",
+                                "text wait reason"),
+              "text-only wait does not set time wait reason");
+        Check(!skip_lua.IsWaiting(), "text-only wait finishes when no text tween is pending");
+
+        // DispatchClick re-fires `over` if Lua's btn.cursor was cleared while
+        // the pointer stayed over the button (hover_id_ == id).
+        const uint8_t px[4] = {255, 255, 255, 255};
+        Check(skip_comp.SetPixels("10.skipbtn", px, 40, 20), "install dock button layer");
+        skip_comp.SetProps("10.skipbtn", {{"left", "10"}, {"top", "10"}});
+        Check(skip_lua.DoString(R"(
+            over_count, click_count, fallback_count = 0, 0, 0
+            btn = { name = 'adv', adv = { p = { bt_skip = { exec = 'do_skip' } } } }
+            function test_btn_over(e, p)
+                over_count = over_count + 1
+                btn.cursor = p.key
+            end
+            function test_btn_click(e, p) click_count = click_count + 1 end
+            function test_fallback() fallback_count = fallback_count + 1 end
+            e:tag{'lyevent', id='10.skipbtn', type='rollover', ['function']='test_btn_over', key='bt_skip'}
+            e:tag{'lyevent', id='10.skipbtn', type='click', over='test_btn_over', click='test_btn_click', key='bt_skip'}
+            e:tag{'setonpush', key='1', ['function']='test_fallback'}
+        )", "setup resync button"), "setup button cursor resync test");
+        skip_lua.SetMousePoint(20, 15); // hovers 10.skipbtn -> over_count=1, btn.cursor='bt_skip'
+        Check(skip_lua.DoString("assert(over_count == 1 and btn.cursor == 'bt_skip')", "hovered"),
+              "hover sets btn.cursor");
+        // Click while cursor is already synced: must not double-fire `over`.
+        skip_lua.ClickAt(20, 15);
+        skip_lua.RunEnterFrame();
+        skip_lua.EndFrame();
+        Check(skip_lua.DoString("assert(over_count == 1 and click_count == 1 and fallback_count == 0)",
+                                "synced click"),
+              "synced hover+click fires click without duplicate over");
+        // Simulate init_adv_btn / wait-blocked hover leaving btn.cursor nil
+        // while pointer never left the button (hover_id_ still == 10.skipbtn).
+        Check(skip_lua.DoString("btn.cursor = nil", "clear cursor"), "clear btn.cursor");
+        skip_lua.ClickAt(20, 15);
+        skip_lua.RunEnterFrame();
+        skip_lua.EndFrame();
+        Check(skip_lua.DoString("assert(over_count == 2 and click_count == 2 and fallback_count == 0)",
+                                "resynced click"),
+              "clicking button after btn.cursor cleared re-fires over and runs exec on first click");
+    }
+    // P0.2 (4K text wrap), P0.4 (solid-color lyc tag), P0.5 (s.* sysvals shadowing),
+    // and P1.9 (trans time=0 must not swallow subsequent wait).
+    {
+        artc::Compositor comp4k;
+        comp4k.Init(3840, 2160);
+        artc::LuaEngine lua4k;
+        const auto sys_dir = std::filesystem::temp_directory_path() / "artc_sysvals_reg";
+        std::filesystem::remove_all(sys_dir);
+        std::filesystem::create_directories(sys_dir);
+        // Seed a polluted compatibility system.dat with s.status.* and s.os entries.
+        {
+            artc::VariableBank poisoned{
+                {"s.status.automode", "1"},
+                {"s.status.controlskip", "1"},
+                {"s.os", "corrupted"},
+                {"g.keep", "yes"},
+            };
+            std::vector<uint8_t> encoded;
+            Check(artc::EncodeVariableBank(poisoned, false, encoded), "encode poisoned system.dat");
+            Check(artc::WriteSaveFile((sys_dir / "system.dat").string(), encoded), "write poisoned system.dat");
+        }
+        lua4k.SetSaveDir(sys_dir.string());
+        Check(lua4k.Init(&packs, ini, "windows", 3840, 2160, &comp4k), "init 4K engine");
+        Check(lua4k.DoString(R"(
+            -- P0.5: Poisoned s.* in system.dat must not shadow live sysvals_.
+            assert(e:var('s.os') == 'windows')
+            assert(e:var('s.status.automode') == '0')
+            assert(e:var('s.status.controlskip') == '0')
+            assert(e:var('g.keep') == 'yes')
+            -- Script writing s.status.controlskip='0' (fileio.lua:18) must not shadow key 17.
+            e:tag{'var', name='s.status.controlskip', data='0'}
+            e:tag{'keyconfig', role='14', keys='17'}
+            e:tag{'skip', allow=1, unread=1}
+        )", "sysvals guard"), "managed sysvals ignore poisoned system.dat and script writes");
+        lua4k.PushKeyDown(17);
+        lua4k.RunEnterFrame();
+        Check(lua4k.DoString("assert(e:var('s.status.controlskip') == '1')", "ctrl skip visible"),
+              "s.status.controlskip stays live after script var write");
+        lua4k.ReleaseAllKeys();
+        lua4k.RunEnterFrame();
+        Check(lua4k.DoString("assert(e:var('s.status.controlskip') == '0')", "ctrl skip released"),
+              "ReleaseAllKeys releases held controlskip");
+        lua4k.EndFrame();
+
+        // P0.2: 4K stage honors font width=2640 instead of clamping to 850.
+        Check(lua4k.DoString(R"(
+            e:tag{'chgmsg', id='1.80.10'}
+            e:tag{'font', width='2640', size='100', color='ffffff'}
+            e:tag{'print', data='Hello 4K'}
+            e:tag{'/chgmsg'}
+        )", "4k wrap"), "print on 4K stage");
+        const auto txt_it = std::find_if(comp4k.Layers().begin(), comp4k.Layers().end(),
+                                         [](const artc::Layer &l) { return l.id == "1.80.10"; });
+        Check(txt_it != comp4k.Layers().end() && txt_it->text_wrap_width == 2640.0f,
+              "4K message layer preserves wrap width 2640");
+
+        // P1: ReleaseAllKeys with held pointer key 1 must not synthesize Decide/advance.
+        lua4k.SetWaiting(true);
+        lua4k.PushKeyDown(1);
+        lua4k.SetTouchCount(1);
+        lua4k.ReleaseAllKeys();
+        lua4k.RunEnterFrame();
+        Check(lua4k.IsWaiting() &&
+              lua4k.DoString("assert(not e:isDecide(1) and e:getTouchCount() == 0)", "no spurious decide"),
+              "ReleaseAllKeys does not synthesize Decide on key 1 or leave touch count stuck");
+        lua4k.SetWaiting(false);
+        lua4k.EndFrame();
+
+        // P0.4: Solid-color lyc parses string and unquoted numeric 6-digit RGB / 8-digit ARGB.
+        Check(lua4k.DoString(R"(
+            e:tag{'lyc', id='bg.drag', width='320', height='180', color='00000000'}
+            e:tag{'lyc', id='bg.flash', width='640', height='360', color='0xffffff'}
+            e:tag{'lyc', id='bg.num_rgb', width='100', height='50', color=0xffffff}
+            e:tag{'lyc', id='bg.num_argb', width='100', height='50', color=0xff000000}
+            e:tag{'lyc', id='bg.num_zero', width='100', height='50', color=0x00000000}
+        )", "solid lyc"), "dispatch solid-color lyc tags");
+        const auto drag_it = std::find_if(comp4k.Layers().begin(), comp4k.Layers().end(),
+                                          [](const artc::Layer &l) { return l.id == "bg.drag"; });
+        const auto flash_it = std::find_if(comp4k.Layers().begin(), comp4k.Layers().end(),
+                                           [](const artc::Layer &l) { return l.id == "bg.flash"; });
+        const auto nrgb_it = std::find_if(comp4k.Layers().begin(), comp4k.Layers().end(),
+                                          [](const artc::Layer &l) { return l.id == "bg.num_rgb"; });
+        const auto nargb_it = std::find_if(comp4k.Layers().begin(), comp4k.Layers().end(),
+                                           [](const artc::Layer &l) { return l.id == "bg.num_argb"; });
+        const auto nzero_it = std::find_if(comp4k.Layers().begin(), comp4k.Layers().end(),
+                                           [](const artc::Layer &l) { return l.id == "bg.num_zero"; });
+        Check(drag_it != comp4k.Layers().end() && drag_it->has_solid_color &&
+              drag_it->solid_color == 0x00000000u && drag_it->w == 320.0f && drag_it->h == 180.0f,
+              "8-digit solid lyc retains transparent ARGB and dimensions");
+        Check(flash_it != comp4k.Layers().end() && flash_it->has_solid_color &&
+              flash_it->solid_color == 0xFFFFFFFFu && flash_it->w == 640.0f && flash_it->h == 360.0f,
+              "6-digit solid lyc defaults alpha to opaque 0xFF");
+        Check(nrgb_it != comp4k.Layers().end() && nrgb_it->has_solid_color &&
+              nrgb_it->solid_color == 0xFFFFFFFFu &&
+              nargb_it != comp4k.Layers().end() && nargb_it->has_solid_color &&
+              nargb_it->solid_color == 0xFF000000u &&
+              nzero_it != comp4k.Layers().end() && nzero_it->has_solid_color &&
+              nzero_it->solid_color == 0x00000000u,
+              "unquoted numeric Lua color literals parse as hex RGB/ARGB cleanly");
+
+        // P1.9: trans time=0 must not swallow a following explicit timed wait.
+        Check(lua4k.DoString("e:tag{'trans', time='0'}; e:tag{'wait', time='500'}", "zero trans wait"),
+              "dispatch zero-time trans followed by timed wait");
+        Check(lua4k.IsWaiting(), "trans time=0 does not swallow subsequent timed wait");
+        lua4k.SetWaiting(false);
+        std::filesystem::remove_all(sys_dir);
+    }
+    // Stage P2 regressions:
+    //  - e:getTouchPoint() table contract ({} vs {[1]={x=...,y=...}})
+    //  - setonsoundfinish forwarding extra attributes (fl, md, ct)
+    //  - LuaEngine::WindowBridge (fullscreen sysvar/exec, iarsys64.dll setwndsize/GetDesktopSize)
+    //  - ARCV v2 BGM SaveSnapshot -> allsoundstop -> LoadSnapshot round-trip
+    {
+        artc::Compositor p2_comp;
+        p2_comp.Init(1280, 720);
+        Output p2_audio;
+        artc::AudioChannels p2_channels(p2_audio);
+        artc::LuaEngine p2_lua;
+        const auto p2_dir = std::filesystem::temp_directory_path() /
+            ("artc_p2_reg_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::remove_all(p2_dir);
+        std::filesystem::create_directories(p2_dir);
+        p2_lua.SetSaveDir(p2_dir.string());
+        Check(p2_lua.Init(&packs, ini, "windows", 1280, 720, &p2_comp, &p2_audio, &p2_channels),
+              "init Stage P2 runtime engine");
+
+        p2_lua.SetTouchCount(0);
+        Check(p2_lua.DoString(R"(
+            local t = e:getTouchPoint()
+            assert(type(t) == 'table' and #t == 0 and next(t) == nil)
+        )", "touch point empty"), "getTouchPoint returns empty table when touch count is 0");
+        p2_lua.SetMousePoint(320, 240);
+        p2_lua.SetTouchCount(1);
+        Check(p2_lua.DoString(R"(
+            local t = e:getTouchPoint()
+            assert(type(t) == 'table' and #t == 1)
+            assert(type(t[1]) == 'table' and t[1].x == 320 and t[1].y == 240)
+            local count = 0
+            for idx, pt in pairs(e:getTouchPoint()) do
+                assert(idx == 1 and pt.x == 320 and pt.y == 240)
+                count = count + 1
+            end
+            assert(count == 1)
+        )", "touch point active"), "getTouchPoint returns 1-based point table iterable with pairs()");
+        p2_lua.SetTouchCount(0);
+
+        Check(p2_lua.DoString(R"(
+            sf_called = 0
+            sf_param = nil
+            function on_p2_sound_done(e, p)
+                sf_called = sf_called + 1
+                sf_param = p
+            end
+            e:tag{'seplay', id='3', file='fs_so', loop='0'}
+            e:tag{'setonsoundfinish', id='3', ['function']='on_p2_sound_done', fl='fs_so', md='se', ct='3'}
+        )", "setup setonsoundfinish"), "register setonsoundfinish with extra attrs");
+        p2_lua.RunEnterFrame();
+        p2_lua.EndFrame();
+        Check(p2_lua.DoString("assert(sf_called == 0)", "sound still playing"),
+              "setonsoundfinish waits while voice is active");
+        p2_audio.File("fs_so").playing = false;
+        p2_lua.RunEnterFrame();
+        p2_lua.EndFrame();
+        Check(p2_lua.DoString(R"(
+            assert(sf_called == 1 and type(sf_param) == 'table')
+            assert(sf_param.id == '3' and sf_param.fl == 'fs_so' and sf_param.md == 'se' and sf_param.ct == '3')
+        )", "verify setonsoundfinish attrs"),
+              "setonsoundfinish forwards fl, md, ct attributes to Lua callback");
+
+        Check(p2_lua.DoString("assert(not e:isFileExists('iarsys64.dll'))", "iarsys64 unbound"),
+              "iarsys64.dll absent before WindowBridge set_window_size is bound");
+        bool fs_state = false;
+        int resized_w = 0, resized_h = 0;
+        artc::LuaEngine::WindowBridge wb;
+        ConfigureTestWindowBridge(wb, fs_state, resized_w, resized_h);
+        p2_lua.SetWindowBridge(wb);
+        Check(p2_lua.DoString(R"(
+            assert(e:isFileExists('iarsys64.dll'))
+            e:tag{'var', name='t.fs', system='fullscreen'}
+            assert(e:var('t.fs') == '0')
+            e:tag{'exec', command='fullscreen'}
+            e:tag{'var', name='t.fs', system='fullscreen'}
+            assert(e:var('t.fs') == '1')
+            e:tag{'callnative', module='iarsys64.dll', method='setwndsize', param='width=1280,height=720', result='t.r'}
+            e:tag{'callnative', module='iarsys64.dll', method='GetDesktopSize', result='t.d'}
+        )", "window bridge tags"), "exercise WindowBridge fullscreen and iarsys64.dll callnative");
+        Check(fs_state && resized_w == 1280 && resized_h == 720,
+              "WindowBridge fullscreen toggle and setwndsize(1280, 720) invoke host callbacks");
+        Check(p2_lua.DoString(R"(
+            local d = e:var('t.d')
+            local x, y, w, h = d:match('^(%-?%d+),(%-?%d+),(%d+),(%d+)$')
+            assert(x == '0' and y == '0' and w == '2560' and h == '1440', 'unexpected desktop rect: ' .. tostring(d))
+        )", "verify GetDesktopSize"),
+              "GetDesktopSize populates result var with 4 comma-separated fields 0,0,<W>,<H>");
+
+        Check(p2_lua.DoString(R"(
+            function p2_noop_save(e, p) end
+            function p2_noop_load(e, p) end
+            e:setEventHandler{onSave='p2_noop_save', onLoad='p2_noop_load'}
+            e:tag{'splay', file='bgm_theme.ogg', loop='1', gain='800'}
+        )", "start looping BGM"), "start looping BGM and register no-op onSave/onLoad");
+        auto bgm_audio_playing = [&]() -> bool {
+            for (const auto &kv : p2_audio.voices) {
+                if (kv.second.file == "bgm_theme.ogg" && p2_audio.IsPlaying(kv.first)) return true;
+            }
+            return false;
+        };
+        Check(p2_channels.IsPlaying("bgm") && bgm_audio_playing(),
+              "BGM is playing before SaveSnapshot");
+        Check(p2_lua.SaveSnapshot("p2_bgm.dat"), "SaveSnapshot captures active BGM into ARCV v2");
+        Check(p2_lua.DoString("e:tag{'allsoundstop'}", "stop all audio"), "dispatch allsoundstop");
+        p2_audio.voices.clear();
+        Check(!p2_channels.IsPlaying("bgm") && !bgm_audio_playing(),
+              "all audio stopped before LoadSnapshot");
+        Check(p2_lua.LoadSnapshot("p2_bgm.dat"), "LoadSnapshot restores ARCV v2 with no-op onLoad");
+        Check(p2_channels.IsPlaying("bgm") && bgm_audio_playing(),
+              "Audio::IsPlaying for BGM is true again after LoadSnapshot even when onLoad does nothing");
+
+        std::filesystem::remove_all(p2_dir);
     }
     Check(e3_private_pass,"Pass private nonloop fades exactly 20 frames once, without finishing globals or loops");
     std::cout << "audio channels and wait regressions passed\n";

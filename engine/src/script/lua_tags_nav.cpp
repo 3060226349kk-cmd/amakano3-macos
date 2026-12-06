@@ -11,8 +11,10 @@
 #include "util/save_storage.h"
 #include "log/logger.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 namespace artc {
@@ -28,10 +30,27 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
         Log(kLogError,"video: file not found: "+file); return true;
     }
     videos_.erase(id);
+    // Artemis overlays pair `<stem>.ogv` with a grayscale alpha mask video
+    // `<stem>_m.ogv` (e.g. image/anime/em_ap1.ogv + em_ap1_m.ogv).
+    VideoDecoder::Bytes mask_bytes;
+    if (!fullscreen && file.size() > 4) {
+        std::string low = file;
+        for (char &c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const bool is_ogv = low.compare(low.size() - 4, 4, ".ogv") == 0;
+        const bool already_mask = low.size() > 6 && low.compare(low.size() - 6, 6, "_m.ogv") == 0;
+        if (is_ogv && !already_mask) {
+            const std::string mask_path = file.substr(0, file.size() - 4) + "_m" + file.substr(file.size() - 4);
+            auto mb = std::make_shared<std::vector<uint8_t>>();
+            if (packs_->Read(mask_path, *mb) && !mb->empty()) {
+                mask_bytes = std::move(mb);
+                Log(kLogInfo, "video: paired alpha mask " + mask_path);
+            }
+        }
+    }
     auto player=std::make_unique<VideoPlayer>(*compositor_,*audio_);
     const auto volume=vars_.find("s.videovol");
     const int gain=volume==vars_.end() ? 1000 : std::atoi(volume->second.c_str());
-    if(!player->Start(bytes,id,m["loop"]=="1",fullscreen,gain,NowMs())) {
+    if(!player->Start(bytes,id,m["loop"]=="1",fullscreen,gain,NowMs(),std::move(mask_bytes))) {
         Log(kLogError,"video: decoder failed: "+file); return true;
     }
     videos_[id]=std::move(player);
@@ -50,28 +69,35 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
 bool LuaEngine::TagWait(const std::string &tag, TagAttrs &m) {
     const std::string sc = m["scenario"];
     const bool after_trans = transition_wait_;
-    if (!sc.empty() || after_trans) {
-        // KrKr2-Next: tweens/transitions now run for real — hold the
-        // runner for their remaining time (a tap still skips it).
+    if (!sc.empty() && sc != "0") {
+        // [wait scenario=1] waits ONLY for the scenario message layer's text
+        // reveal (`textTween`), never for unrelated background CG pans
+        // (`lytween`), and uses `text_wait_` rather than `timed_wait_` so
+        // e:getScriptWaitReason() reports `{textTween}` without `time` —
+        // keeping ADV dock/tablet buttons clickable during text reveal.
         transition_wait_ = false;
+        const double pending = compositor_ ? compositor_->PendingTextMs(NowMs()) : 0;
+        if (pending > 1) SetTextWait(m["input"] != "0");
+        return true;
+    }
+    const bool has_explicit_wait =
+        (m.count("time") && std::atoi(m["time"].c_str()) > 0) ||
+        (m.count("0") && std::atoi(m["0"].c_str()) > 0) ||
+        (m.count("se") && !m["se"].empty());
+    if (after_trans && !has_explicit_wait) {
         // A wait that follows [trans] is the kernel's wt: it holds the
         // script for the TRANSITION's remaining time, not for every
         // pending tween. Slow decorative tweens started under the trans
         // (e.g. a 150s background pan at a route intro) are meant to keep
         // running beneath the dialogue — waiting on max pending animation
         // serialized the whole intro behind the pan and locked input.
-        double pending = 0;
-        if (compositor_) {
-            if (after_trans)
-                pending = compositor_->TransitionRemainingMs(NowMs());
-            else
-                pending = std::max(
-                    compositor_->PendingBlockingAnimationMs(NowMs()),
-                    compositor_->PendingTextMs(NowMs()));
-        }
-        if (pending > 1) SetTimedWait(static_cast<int>(std::min(pending, 2147483647.0)), m["input"] != "0");
+        transition_wait_ = false;
+        const double pending = compositor_ ? compositor_->TransitionRemainingMs(NowMs()) : 0;
+        if (pending > 1)
+            SetTimedWait(static_cast<int>(std::min(pending, 2147483647.0)), m["input"] != "0");
         return true;
     }
+    transition_wait_ = false;
     int time = 0;
     const auto it = m.find("time");
     if (it != m.end()) time = std::atoi(it->second.c_str());
@@ -113,7 +139,10 @@ bool LuaEngine::TagWait(const std::string &tag, TagAttrs &m) {
 // from a [return] (always pops the frame).
 bool LuaEngine::TagStopReturn(const std::string &tag, TagAttrs &m) {
     if (!stop_handler_) return false;
-    if (tag == "stop" && auto_stop_stop_) SetAutoMode(false);
+    if (tag == "stop") {
+        if (auto_stop_stop_) SetAutoMode(false);
+        SetSkipMode(false);
+    }
     stop_handler_(tag);
     return true;
 }
@@ -195,6 +224,112 @@ bool LuaEngine::TagWt(const std::string &tag, TagAttrs &m) {
     if (!compositor_) return false;
     const double pending = compositor_->PendingBlockingAnimationMs(NowMs());
     if (pending > 1) SetTimedWait(static_cast<int>(std::min(pending, 2147483647.0)));
+    return true;
+}
+
+// [file command="delete" target="..."] — strictly restricted to regular files
+// inside save_dir_ (never touches the read-only game asset directory).
+bool LuaEngine::TagFile(const std::string &tag, TagAttrs &m) {
+    const std::string cmd = m["command"];
+    if (cmd != "delete") return true;
+    if (save_dir_.empty()) return true;
+    std::string target = m["target"];
+    if (target.empty()) return true;
+    std::replace(target.begin(), target.end(), '\\', '/');
+    auto strip_prefix = [&](std::string base) {
+        if (base.empty()) return;
+        std::replace(base.begin(), base.end(), '\\', '/');
+        while (!base.empty() && base.back() == '/') base.pop_back();
+        if (!base.empty() && target.size() > base.size() + 1 &&
+            target.compare(0, base.size(), base) == 0 && target[base.size()] == '/') {
+            target.erase(0, base.size() + 1);
+        }
+    };
+    strip_prefix(save_dir_);
+    if (const auto sp = sysvals_.find("savepath"); sp != sysvals_.end())
+        strip_prefix(sp->second);
+    const std::string resolved = SavePath(save_dir_, target);
+    if (resolved.empty()) {
+        Log(kLogWarn, "file delete: rejected path outside save_dir: " + m["target"]);
+        return true;
+    }
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(resolved, ec)) {
+        std::filesystem::remove(resolved, ec);
+        if (ec) Log(kLogWarn, "file delete failed: " + resolved + " (" + ec.message() + ")");
+        else Log(kLogInfo, "file delete: removed " + target);
+    }
+    return true;
+}
+
+// [callnative module="..." method="..." param="..." result="..."] — Windows
+// helper DLL bridge (e.g. iarsys64.dll window sizing & desktop metrics).
+bool LuaEngine::TagCallNative(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    const std::string result = m["result"];
+    std::string mod = m["module"];
+    std::string method = m["method"];
+    for (char &c : mod) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (char &c : method) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    if (mod.find("iarsys") != std::string::npos) {
+        if (method == "setwndsize" || method == "setwindowsize") {
+            int w = m.count("width") ? std::atoi(m["width"].c_str()) : 0;
+            int h = m.count("height") ? std::atoi(m["height"].c_str()) : 0;
+            const std::string &param = m["param"];
+            if ((w <= 0 || h <= 0) && !param.empty()) {
+                size_t pos = 0;
+                while (pos < param.size()) {
+                    const size_t comma = param.find(',', pos);
+                    const std::string item = param.substr(
+                        pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                    const size_t eq = item.find('=');
+                    if (eq != std::string::npos) {
+                        std::string k = item.substr(0, eq);
+                        for (char &c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        const int v = std::atoi(item.substr(eq + 1).c_str());
+                        if (k == "width" || k == "w") w = v;
+                        else if (k == "height" || k == "h") h = v;
+                    }
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+                if (w <= 0 || h <= 0) (void)std::sscanf(param.c_str(), "%d,%d", &w, &h);
+            }
+            const bool ok = (w > 0 && h > 0 && window_bridge_.set_window_size)
+                ? window_bridge_.set_window_size(w, h)
+                : false;
+            if (!result.empty()) vars_[result] = ok ? "1" : "0";
+            return true;
+        }
+        if (method == "getdesktopsize") {
+            int x = 0, y = 0;
+            int w = sysvals_.count("screen_width") ? std::atoi(sysvals_["screen_width"].c_str()) : 1920;
+            int h = sysvals_.count("screen_height") ? std::atoi(sysvals_["screen_height"].c_str()) : 1080;
+            if (window_bridge_.get_desktop_size) {
+                (void)window_bridge_.get_desktop_size(&x, &y, &w, &h);
+            }
+            if (!result.empty()) {
+                vars_[result] = std::to_string(x) + "," + std::to_string(y) + "," +
+                                std::to_string(w) + "," + std::to_string(h);
+            }
+            return true;
+        }
+        if (method == "getwindowrect" || method == "getwndrect") {
+            int x = 0, y = 0;
+            int w = sysvals_.count("screen_width") ? std::atoi(sysvals_["screen_width"].c_str()) : 1280;
+            int h = sysvals_.count("screen_height") ? std::atoi(sysvals_["screen_height"].c_str()) : 720;
+            if (window_bridge_.get_window_rect) {
+                (void)window_bridge_.get_window_rect(&x, &y, &w, &h);
+            }
+            if (!result.empty()) {
+                vars_[result] = std::to_string(x) + "," + std::to_string(y) + "," +
+                                std::to_string(w) + "," + std::to_string(h);
+            }
+            return true;
+        }
+    }
+    if (!result.empty()) vars_[result] = "";
     return true;
 }
 

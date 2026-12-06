@@ -8,7 +8,13 @@
 
 namespace artc {
 struct EmoteImage {
+    // Logical icon size in model/motion space (1x coordinates) and physical
+    // decoded RGBA texture dimensions (`pixel_width` x `pixel_height`). For
+    // HiDPI atlases (`resolution > 1`, e.g. 4K models with resolution=2),
+    // `pixel_width/height` hold the full-resolution crop while `width/height`
+    // and `origin_x/y` stay in logical motion space.
     int width=0,height=0;
+    int pixel_width=0,pixel_height=0;
     double origin_x=0,origin_y=0;
     std::vector<uint8_t> rgba;
 };

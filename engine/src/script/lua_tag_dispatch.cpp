@@ -15,6 +15,9 @@
 // block.
 #include "script/lua_engine.h"
 #include "log/logger.h"
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <map>
 #include <string>
 
@@ -28,37 +31,48 @@ namespace artc {
 LuaEngine::TagAttrs LuaEngine::TraceAndCollectAttrs(lua_State *L,
                                                      const std::string &tagname) {
     Log(kLogDebug, "tag: " + tagname);
-    // first-occurrence tag trace: reveals what the scripts ask the engine
-    // for without flooding logcat at frame rate
-    {
-        std::string summary = tagname;
-        lua_pushnil(L);
-        bool first = true;
-        while (lua_next(L, 2) != 0) {
-            if (lua_type(L, -2) == LUA_TSTRING) {
-                const char *k = lua_tostring(L, -2);
-                const char *v = lua_tostring(L, -1);
-                if (k && v) {
-                    summary += first ? " {" : ", ";
-                    first = false;
-                    summary += std::string(k) + "=" + v;
-                }
-            }
-            lua_pop(L, 1);
-        }
-        if (!first) summary += "}";
-        if (seen_tags_.insert(summary).second) Log(kLogInfo, "tag[trace]: " + summary);
-    }
+    // Collect attrs and build the first-occurrence trace in a single pass so
+    // numeric `lyc color=0x...` literals are inspected before lua_tostring
+    // mutates numbers into base-10 strings in place.
+    std::string summary = tagname;
+    bool first = true;
     TagAttrs m;
     lua_pushnil(L);
     while (lua_next(L, 2) != 0) {
         if (lua_type(L, -2) == LUA_TSTRING) {
             const char *k = lua_tostring(L, -2);
-            const char *v = lua_tostring(L, -1); // numbers: value slot, safe
-            if (k && v) m[k] = ResolveValue(v);
+            if (k) {
+                std::string raw;
+                bool ok = false;
+                if (tagname == "lyc" && std::strcmp(k, "color") == 0 &&
+                    lua_type(L, -1) == LUA_TNUMBER) {
+                    const double dn = lua_tonumber(L, -1);
+                    if (dn >= 0.0 && dn <= 4294967295.0) {
+                        const uint32_t v = static_cast<uint32_t>(dn);
+                        char buf[16];
+                        if (v == 0 || (v & 0xFF000000u) != 0)
+                            std::snprintf(buf, sizeof(buf), "0x%08x", v);
+                        else
+                            std::snprintf(buf, sizeof(buf), "0x%06x", v);
+                        raw = buf;
+                        ok = true;
+                    }
+                } else {
+                    const char *v = lua_tostring(L, -1); // numbers: value slot, safe
+                    if (v) { raw = v; ok = true; }
+                }
+                if (ok) {
+                    summary += first ? " {" : ", ";
+                    first = false;
+                    summary += std::string(k) + "=" + raw;
+                    m[k] = ResolveValue(raw);
+                }
+            }
         }
         lua_pop(L, 1);
     }
+    if (!first) summary += "}";
+    if (seen_tags_.insert(summary).second) Log(kLogInfo, "tag[trace]: " + summary);
     return m;
 }
 
@@ -82,9 +96,10 @@ LuaEngine::RawTagTable() {
 const std::unordered_map<std::string, LuaEngine::TagHandler> &
 LuaEngine::TagTable() {
     static const std::unordered_map<std::string, LuaEngine::TagHandler> k = {
-        // input / auto-mode
+        // input / auto-mode / skip
         {"automode", &LuaEngine::TagAutoMode},
-        {"exec", &LuaEngine::TagExecAutoMode},
+        {"skip", &LuaEngine::TagSkip},
+        {"exec", &LuaEngine::TagExec},
         {"setonautomodein", &LuaEngine::TagAutoModeEvent},
         {"setonautomodeout", &LuaEngine::TagAutoModeEvent},
         {"delonautomodein", &LuaEngine::TagAutoModeEvent},
@@ -117,6 +132,8 @@ LuaEngine::TagTable() {
         {"takess", &LuaEngine::TagTakeSs},
         {"savess", &LuaEngine::TagSaveSs},
         {"wt", &LuaEngine::TagWt},
+        {"file", &LuaEngine::TagFile},
+        {"callnative", &LuaEngine::TagCallNative},
         // audio: one handler computes the shared channel/time/gain params
         {"splay", &LuaEngine::TagAudio},        {"sxfade", &LuaEngine::TagAudio},
         {"sstop", &LuaEngine::TagAudio},         {"sfade", &LuaEngine::TagAudio},
@@ -153,10 +170,15 @@ LuaEngine::TagTable() {
         {"repeatedly", &LuaEngine::TagNoOp},      {"autoskip_disable", &LuaEngine::TagNoOp},
         {"macroadd", &LuaEngine::TagNoOp},        {"macrodel", &LuaEngine::TagNoOp},
         {"loading", &LuaEngine::TagNoOp},         {"saving", &LuaEngine::TagNoOp},
+        {"caption", &LuaEngine::TagNoOp},         {"mouse", &LuaEngine::TagNoOp},
+        {"autosave", &LuaEngine::TagNoOp},        {"openbrowser", &LuaEngine::TagNoOp},
+        {"httpget", &LuaEngine::TagNoOp},         {"trophy", &LuaEngine::TagNoOp},
+        {"autoplay", &LuaEngine::TagNoOp},        {"edwait", &LuaEngine::TagNoOp},
         // message-layer text pipeline
         {"fontdefault", &LuaEngine::TagFontDefault},
         {"fontinit", &LuaEngine::TagFontInit},
         {"font_close", &LuaEngine::TagFontClose},
+        {"/font", &LuaEngine::TagFontEnd},
         {"glyph", &LuaEngine::TagGlyph},
         {"chgmsg", &LuaEngine::TagChgMsg},
         {"scetween", &LuaEngine::TagScetween},

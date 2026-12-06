@@ -1,6 +1,6 @@
 #!/bin/bash
-# Stage 4: Atomic assembly, icon extraction, zero-warning ObjC++ host compile,
-# strict deep codesign, and rollback-safe installation to ~/Applications/甜蜜女友3.app
+# Stage 4: Atomic assembly, icon extraction, SHA-verified static core check,
+# zero-warning ObjC++ host compile, strict deep codesign, and rollback-safe installation
 set -euo pipefail
 
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
@@ -8,7 +8,7 @@ ENG="$PROJ/engine"
 FFMPEG_DIR="$PROJ/stage/ffmpeg"
 ANGLE_DIR="$PROJ/stage/angle"
 GLES_BUILD="$PROJ/stage/build-gles"
-DEFAULT_GAME_DIR="$HOME/Projects/AMAKANO3"
+DEFAULT_GAME_DIR="$HOME/Projects/Gal/Amakano3/game"
 GAME_DIR="${GAME_DIR:-}"
 if [[ -z "$GAME_DIR" && -d "$DEFAULT_GAME_DIR" ]]; then
   GAME_DIR="$DEFAULT_GAME_DIR"
@@ -19,6 +19,24 @@ EXEC_NAME="Amakano3"
 APP_BUNDLE="$APP_OUT_DIR/$APP_NAME.app"
 STAMP="$PROJ/state/checkpoints/04_build_app.done"
 mkdir -p "$PROJ/state/checkpoints"
+
+if pgrep -x "$EXEC_NAME" >/dev/null 2>&1 || pgrep -f "/Contents/MacOS/$EXEC_NAME([[:space:]]|$)" >/dev/null 2>&1; then
+  echo "ERROR: $APP_NAME ($EXEC_NAME) is currently running; refusing to overwrite live app bundle." >&2
+  exit 1
+fi
+
+ENG_SHA="$(
+  find "$ENG/src" "$ENG/third_party" "$ENG/CMakeLists.txt" "$ENG/cmake" -type f -print0 \
+    | LC_ALL=C sort -z \
+    | xargs -0 shasum -a 256 \
+    | shasum -a 256 \
+    | awk '{print $1}'
+)"
+BUILT_SHA="$(cat "$GLES_BUILD/libartemis_core.a.sha256" 2>/dev/null || true)"
+if [[ ! -f "$GLES_BUILD/libartemis_core.a" || "$BUILT_SHA" != "$ENG_SHA" ]]; then
+  echo "ERROR: libartemis_core.a SHA ($BUILT_SHA) does not match live engine tree ($ENG_SHA)!" >&2
+  exit 1
+fi
 
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
 WORK="$(mktemp -d)"
@@ -44,6 +62,12 @@ if [[ -n "$GAME_DIR" && -f "$GAME_DIR/全CG存档/amakano3/saveg.dat" ]]; then
   cp -f "$GAME_DIR/全CG存档/amakano3/saveg.dat" "$WORK/cg_whitelist/saveg.dat"
   (cd "$WORK/cg_whitelist" && /usr/bin/zip -q -9 "$BUNDLE/Contents/Resources/full_cg_unlock.zip" saveg.dat)
 fi
+
+BUILT_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+cat > "$BUNDLE/Contents/Resources/engine-base.txt" <<EOF
+engine_tree_sha=$ENG_SHA
+built_utc=$BUILT_UTC
+EOF
 
 echo "[Stage 4] Staging arm64 ANGLE Metal dylibs..."
 cp -f "$ANGLE_DIR/lib/libEGL.dylib"    "$BUNDLE/Contents/Frameworks/libEGL.dylib"
@@ -143,8 +167,9 @@ fi
 
 mv "$BUNDLE" "$APP_BUNDLE"
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+shasum -a 256 "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" > "$PROJ/state/build_sha256.txt"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
   -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 
-date -u +"%Y-%m-%dT%H:%M:%SZ" > "$STAMP"
+printf '%s\n' "$BUILT_UTC" > "$STAMP"
 echo "[Stage 4] Built and signed $APP_BUNDLE successfully."

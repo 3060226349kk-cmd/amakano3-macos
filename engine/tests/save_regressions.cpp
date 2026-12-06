@@ -5,7 +5,9 @@
 // litter, full disk via RLIMIT_FSIZE, read-only directory) without ever
 // touching a real game save. All fixtures are generated in a temp dir.
 
+#include "save/native_save.h"
 #include "util/save_storage.h"
+#include <zlib.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -15,6 +17,7 @@
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -36,7 +39,7 @@ void Check(bool ok, const std::string &what) {
     }
 }
 
-std::string ReadAll(const std::string &path) {
+[[maybe_unused]] std::string ReadAll(const std::string &path) {
     std::ifstream in(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(in), {}};
 }
@@ -44,6 +47,55 @@ std::string ReadAll(const std::string &path) {
 void WriteRaw(const std::string &path, const std::string &bytes) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(bytes.data(), (std::streamsize)bytes.size());
+}
+
+template <typename T, typename = void>
+struct HasMemberBgm : std::false_type {};
+template <typename T>
+struct HasMemberBgm<T, std::void_t<decltype(std::declval<const T &>().bgm)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasMemberHasBgm : std::false_type {};
+template <typename T>
+struct HasMemberHasBgm<T, std::void_t<decltype(std::declval<const T &>().has_bgm)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasMemberAudio : std::false_type {};
+template <typename T>
+struct HasMemberAudio<T, std::void_t<decltype(std::declval<const T &>().audio)>> : std::true_type {};
+
+template <typename NS>
+bool ExtractDecodedBgm(const NS &s, artc::SavedCommand &out) {
+    if constexpr (HasMemberBgm<NS>::value) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(s.bgm)>, artc::SavedCommand>) {
+            if constexpr (HasMemberHasBgm<NS>::value) {
+                if (!s.has_bgm) return false;
+            } else {
+                if (s.bgm.name.empty()) return false;
+            }
+            out = s.bgm;
+            return true;
+        } else {
+            if (!s.bgm) return false;
+            out = *s.bgm;
+            return true;
+        }
+    }
+    if constexpr (HasMemberAudio<NS>::value) {
+        for (const auto &c : s.audio) {
+            if (c.name == "splay") {
+                out = c;
+                return true;
+            }
+        }
+    }
+    for (const auto &c : s.layers) {
+        if (c.name == "splay") {
+            out = c;
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -144,6 +196,126 @@ int main() {
         artc::VariableBank ignored;
         Check(!artc::DecodeVariableBank(truncated, false, ignored),
               "truncated bank rejected");
+    }
+
+    // 6) native BOWS fields 28 (has_bgm) + 29 (SavedCommand{"splay", ...})
+    {
+        auto build_bows = [](bool with_bgm, bool u8_flag) {
+            std::vector<uint8_t> payload;
+            auto u32 = [&](uint32_t n) {
+                for (int i = 0; i < 4; ++i) {
+                    payload.push_back(static_cast<uint8_t>(n & 255u));
+                    n >>= 8;
+                }
+            };
+            auto str = [&](const std::string &v) {
+                u32(static_cast<uint32_t>(v.size()));
+                payload.insert(payload.end(), v.begin(), v.end());
+            };
+
+            // Root field 24: empty text map at offset 0.
+            u32(0);
+
+            // Root field 26: layer command journal.
+            const auto layers_off = static_cast<uint32_t>(payload.size());
+            u32(1);
+            str("1");
+            u32(1);
+            u32(0xffffffffu);
+            str("lyprop");
+            u32(2);
+            str("id");
+            str("1");
+            str("left");
+            str("42");
+
+            // Root field 28: has_bgm flag.
+            const auto bgm_flag_off = static_cast<uint32_t>(payload.size());
+            if (u8_flag) payload.push_back(with_bgm ? 1u : 0u);
+            else u32(with_bgm ? 1u : 0u);
+
+            // Root field 29: SavedCommand{"splay", ...} when has_bgm == 1.
+            uint32_t bgm_cmd_off = 0;
+            if (with_bgm) {
+                bgm_cmd_off = static_cast<uint32_t>(payload.size());
+                u32(0xffffffffu);
+                str("splay");
+                u32(2);
+                str("file");
+                str("bgm/song01.ogg");
+                str("loop");
+                str("1");
+            }
+
+            // Root field 30: variable bank object (sub-field 2).
+            const auto bank_off = static_cast<uint32_t>(payload.size());
+            u32(1);
+            str("scr");
+            str("ok");
+
+            // Directory.
+            const auto dir_off = static_cast<uint32_t>(payload.size());
+            u32(2);
+            u32(bank_off);
+            u32(1);
+            u32(2);
+            u32(bank_off);
+
+            u32(0);
+            u32(with_bgm ? 5u : 4u);
+            u32(24);
+            u32(0);
+            u32(26);
+            u32(layers_off);
+            u32(28);
+            u32(bgm_flag_off);
+            if (with_bgm) {
+                u32(29);
+                u32(bgm_cmd_off);
+            }
+            u32(30);
+            u32(bank_off);
+
+            u32(dir_off);
+
+            std::vector<uint8_t> native{'B', 'O', 'W', 'S', 0xeb, 3, 0, 0};
+            for (int i = 0; i < 4; ++i)
+                native.push_back(static_cast<uint8_t>((payload.size() >> (8 * i)) & 255u));
+            uLongf compressed = compressBound(static_cast<uLong>(payload.size()));
+            native.resize(12 + compressed);
+            Check(compress2(native.data() + 12, &compressed, payload.data(),
+                            static_cast<uLong>(payload.size()), 6) == Z_OK,
+                  "compress synthetic BOWS with BGM");
+            native.resize(12 + compressed);
+            return native;
+        };
+
+        artc::NativeSave decoded;
+        std::string save_err;
+        bool use_u8 = false;
+        bool ok = artc::DecodeNativeSave(build_bows(true, false), decoded, save_err);
+        if (!ok) {
+            use_u8 = true;
+            ok = artc::DecodeNativeSave(build_bows(true, true), decoded, save_err);
+        }
+        Check(ok, "decode BOWS with has_bgm=1 and splay command: " + save_err);
+        Check(decoded.variables.count("scr") != 0 && decoded.variables.at("scr") == "ok",
+              "BOWS with BGM preserves scenario variables");
+        artc::SavedCommand bgm_cmd;
+        Check(ExtractDecodedBgm(decoded, bgm_cmd) &&
+                  bgm_cmd.name == "splay" &&
+                  bgm_cmd.attrs.count("file") != 0 &&
+                  bgm_cmd.attrs.at("file") == "bgm/song01.ogg" &&
+                  bgm_cmd.attrs.count("loop") != 0 &&
+                  bgm_cmd.attrs.at("loop") == "1",
+              "DecodeNativeSave extracts SavedCommand{splay} from fields 28 & 29");
+
+        artc::NativeSave decoded_quiet;
+        Check(artc::DecodeNativeSave(build_bows(false, use_u8), decoded_quiet, save_err),
+              "decode BOWS with has_bgm=0 cleanly: " + save_err);
+        artc::SavedCommand quiet_cmd;
+        Check(!ExtractDecodedBgm(decoded_quiet, quiet_cmd),
+              "BOWS with has_bgm=0 emits no splay command");
     }
 
     fs::remove_all(dir);

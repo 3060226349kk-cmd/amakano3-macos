@@ -13,17 +13,28 @@ public:
     enum QueryFlag { Push=2, Down=4, DownEdge=8, UpEdge=16, Decide=32 };
     static constexpr int Count=320;
     void Press(int key) {
-        if (key<0 || key>=256) return;
+        if (key<0 || key>=Count) return;
         auto& k=keys_[key];
         k.push=true;
         if (!k.down) k.down_edge=true;
         k.down=true;
     }
     void Release(int key) {
-        if (key<0 || key>=256) return;
+        if (key<0 || key>=Count) return;
         auto& k=keys_[key];
         if (k.down) k.up_edge=true;
         k.down=false;
+    }
+    void ReleaseAll() {
+        for (auto& k : keys_) {
+            // Focus loss / modal cancel releases held keys without synthesizing
+            // up_edge, because key 1/138 Decide reads up_edge and would otherwise
+            // fire a spurious tap/advance on focus loss.
+            k.down = false;
+            k.push = false;
+            k.down_edge = false;
+            k.up_edge = false;
+        }
     }
     void Override(int key, int status) {
         const uint8_t bits=status==-1 ? 0 : (status & 0x3e) | 1;

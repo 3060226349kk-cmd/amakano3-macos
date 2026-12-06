@@ -44,6 +44,7 @@ struct LayerCoverage {
     float rect[4]={0,0,0,0};
     uint32_t mask=0;
     int mask_width=0,mask_height=0;
+    int stage_width=0,stage_height=0;
     // Stage masks (E-mote stencil composites) store coverage in the alpha
     // channel; file masks carry it in red*alpha.
     bool mask_alpha=false;
@@ -56,6 +57,7 @@ class LayerShaders {
 public:
     bool Load(const std::string& id,const std::string& source);
     void ReleaseGl();
+    void Clear();
     uint32_t Begin(size_t depth,int width,int height,uint32_t parent,bool parent_top_down);
     bool End(size_t depth,const LayerEffect& effect,uint32_t parent,bool parent_top_down,
              float opacity,const std::vector<std::pair<std::string,uint32_t>>& textures,const LayerCoverage& coverage={});
@@ -65,7 +67,7 @@ private:
     struct Group { Surface raw,fore,back,capture;int width=0,height=0; };
     std::map<std::string,Program> programs_;
     std::vector<Group> groups_;
-    uint32_t copy_=0,builtin_=0,white_=0,coverage_=0;
+    uint32_t copy_=0,builtin_=0,white_=0,coverage_=0,quad_vbo_=0;
     uint32_t Compile(const std::string& source,bool wrap);
     bool Allocate(Group& group,int width,int height);
     void Quad(uint32_t program,const Surface& target,int width,int height,bool top_down);

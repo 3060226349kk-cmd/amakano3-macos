@@ -31,10 +31,43 @@ bool LuaEngine::TagAutoMode(const std::string &tag, TagAttrs &m) {
     return true;
 }
 
-bool LuaEngine::TagExecAutoMode(const std::string &tag, TagAttrs &m) {
-    if (m["command"] != "automode") return false;
-    SetAutoMode(m.count("mode") ? m["mode"] != "0" : !auto_enabled_);
+bool LuaEngine::TagSkip(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    if (m.count("allow")) {
+        skip_allowed_ = m["allow"] != "0";
+        if (!skip_allowed_) {
+            SetSkipMode(false);
+            SetControlSkip(false);
+        }
+    }
     return true;
+}
+
+bool LuaEngine::TagExec(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    if (m["command"] == "automode") {
+        SetAutoMode(m.count("mode") ? m["mode"] != "0" : !auto_enabled_);
+        return true;
+    }
+    if (m["command"] == "skip") {
+        SetSkipMode(m.count("mode") ? m["mode"] != "0" : !skip_enabled_);
+        return true;
+    }
+    if (m["command"] == "fullscreen") {
+        const bool cur_fs = window_bridge_.is_fullscreen
+            ? window_bridge_.is_fullscreen()
+            : (sysvals_.count("fullscreen") && sysvals_["fullscreen"] != "0");
+        const bool want_fs = m.count("mode") ? (m["mode"] != "0") : !cur_fs;
+        if (window_bridge_.set_fullscreen) window_bridge_.set_fullscreen(want_fs);
+        const bool after_fs = window_bridge_.is_fullscreen ? window_bridge_.is_fullscreen() : want_fs;
+        sysvals_["fullscreen"] = after_fs ? "1" : "0";
+        return true;
+    }
+    if (m["command"] == "minimize") {
+        if (window_bridge_.minimize) window_bridge_.minimize();
+        return true;
+    }
+    return false;
 }
 
 bool LuaEngine::TagAutoModeEvent(const std::string &tag, TagAttrs &m) {
@@ -45,7 +78,9 @@ bool LuaEngine::TagAutoModeEvent(const std::string &tag, TagAttrs &m) {
 }
 
 bool LuaEngine::TagKeyConfig(const std::string &tag, TagAttrs &m) {
-    auto& keys=key_roles_[std::atoi(m["role"].c_str())];
+    (void)tag;
+    const int role = std::atoi(m["role"].c_str());
+    auto& keys=key_roles_[role];
     keys.clear();
     const auto& list=m["keys"];
     size_t start=0;
@@ -59,6 +94,7 @@ bool LuaEngine::TagKeyConfig(const std::string &tag, TagAttrs &m) {
         if(end==std::string::npos) break;
         start=end+1;
     }
+    if (role == 14 && keys.empty()) SetControlSkip(false);
     return true;
 }
 
@@ -88,15 +124,17 @@ bool LuaEngine::TagCallLua(const std::string &tag, TagAttrs &m) {
     return true;
 }
 
-// KrKr2-Next: setonsoundfinish {id, function} — fired once the voice ends.
+// KrKr2-Next: setonsoundfinish {id, function, ...} — fired once the voice ends.
 bool LuaEngine::TagSoundFinish(const std::string &tag, TagAttrs &m) {
     if (!compositor_) return false;
     const std::string sid = m["id"];
     if (!sid.empty()) {
-        if (tag == "setonsoundfinish" && !m["function"].empty())
-            onsoundfinish_[sid] = m["function"];
-        else
+        if (tag == "setonsoundfinish" && !m["function"].empty()) {
+            std::vector<std::pair<std::string, std::string>> attrs(m.begin(), m.end());
+            onsoundfinish_[sid] = std::move(attrs);
+        } else {
             onsoundfinish_.erase(sid);
+        }
     }
     return true;
 }

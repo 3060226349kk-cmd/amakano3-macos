@@ -41,6 +41,9 @@ public:
     virtual void SetPan(const std::string &key, int pan1000);
     void PauseAll();
     void ResumeAll();
+    void SetMasterMute(bool muted);
+    bool IsMasterMuted() const;
+    void AdvanceMuted(double dt_ms);
 
 private:
     Impl *impl_;

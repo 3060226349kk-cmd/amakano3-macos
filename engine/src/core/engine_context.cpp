@@ -168,11 +168,33 @@ bool EngineContext::BootFramework(bool drain_boot_queue) {
     runner_->SetPackSource(packs_.get());
     runner_->SetLuaEngine(lua_.get());
 
+    // Bind runner & call/stop handlers before running system/first.iet so an
+    // early boot-time dialog/estag call (e.g. corrupted system.dat caution)
+    // never drops its call handler or leaves `allkeystopex` stuck true.
+    lua_->SetScriptRunner(runner_.get());
+    AsbRunner *r = runner_.get();
+    lua_->SetCallHandler([r](const std::string &file, const std::string &label) {
+        r->Call(file, label);
+    });
+    lua_->SetStopHandler([r](const std::string &tag) {
+        if (tag == "stop") {
+            r->Halt();
+            return;
+        }
+        if (!r->Return()) r->Halt();
+    });
+
     IetRunner iet(packs_.get(), lua_.get());
     if (!iet.Run("system/first.iet")) {
         Log(kLogError, "engine: system/first.iet missing; boot aborted");
         return false;
     }
+    // Clear any orphaned boot-time `allkeystopex` if `tag_dialog` aborted
+    // before `scr.est` was initialized in `system_initialize`.
+    lua_->DoString(
+        "if allkeystopex and not (type(scr)=='table' and type(scr.est)=='table' and #scr.est > 0) then "
+        "allkeystopex = nil end",
+        "boot-keystop-guard");
     // Park the script runner on the boot script so bare-label tags queued by
     // the boot chain resolve in first.iet (see AsbRunner::LoadBootAnchor).
     runner_->LoadBootAnchor("system/first.iet");
@@ -198,22 +220,8 @@ bool EngineContext::BootFramework(bool drain_boot_queue) {
         }
     }
 
-    lua_->SetScriptRunner(runner_.get());
-    AsbRunner *r = runner_.get();
     lua_->SetJumpHandler([r](const std::string &file, const std::string &label) {
         r->Jump(file, label);
-    });
-    lua_->SetCallHandler([r](const std::string &file, const std::string &label) {
-        r->Call(file, label);
-    });
-    lua_->SetStopHandler([r](const std::string &tag) {
-        // [stop] halts the script until an explicit jump/call re-enters it;
-        // [return] pops the call frame.
-        if (tag == "stop") {
-            r->Halt();
-            return;
-        }
-        if (!r->Return()) r->Halt();
     });
     Log(kLogInfo, "engine: boot sequence finished");
     return true;
@@ -227,6 +235,8 @@ bool EngineContext::Boot(const std::string &data_dir, const std::string &os_id,
 void EngineContext::ResetSession() {
     runner_.reset();
     lua_.reset();
+    if (audio_) audio_->StopAll();
+    if (sounds_) sounds_->Reset();
 }
 
 void EngineContext::Shutdown() {

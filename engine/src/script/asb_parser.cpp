@@ -172,7 +172,15 @@ bool AsbRunner::Jump(const std::string &file, const std::string &label) {
         return false;
     }
     Log(kLogInfo, "asb: load " + file + " label=" + label);
-    if (!Load(image, label)) return false;
+    // A real jump abandons the previous cursor's wait (e.g. ResetStack()
+    // popping frames via Return() restores the saved story click-wait right
+    // before quickjump jumps to *main_blj). Preserve the wait if Load fails.
+    LuaEngine::WaitState prev_wait{};
+    if (lua_) prev_wait = lua_->SuspendWait();
+    if (!Load(image, label)) {
+        if (lua_) lua_->RestoreWait(prev_wait);
+        return false;
+    }
     current_file_ = file;
     IndexLoadedLabels();
     return true;
@@ -208,7 +216,7 @@ bool AsbRunner::ResolveGlobalLabel(const std::string &label, std::string *file) 
 
 namespace {
 bool WaitActive(const LuaEngine::WaitState &w) {
-    return w.waiting || w.timed || w.sound || w.transition ||
+    return w.waiting || w.timed || w.text || w.sound || w.transition ||
            !w.video_key.empty();
 }
 struct FlagGuard {
@@ -343,7 +351,7 @@ LuaEngine::WaitState WaitFromCheckpoint(const CheckpointWait& state) {
     return {state.waiting, state.timed, state.accept_input, state.announced,
             state.sound, state.transition, state.sound_key, state.video_key,
             std::chrono::steady_clock::now() + std::chrono::milliseconds(state.remaining_ms),
-            state.auto_elapsed};
+            state.auto_elapsed, false};
 }
 
 bool ValidCheckpointWait(const CheckpointWait& wait, std::string& error) {
@@ -541,6 +549,11 @@ bool AsbRunner::FindLabel(const std::string &label, size_t *pc) {
 
 void AsbRunner::JumpTo(const std::string &label) {
     ++flow_revision_;
+    // A jump transfers control away from any stale click/timed wait left on
+    // the abandoned cursor (e.g. after ResetStack() pops back to a frame whose
+    // saved `@` wait was restored by Return(), followed by jump -> *main_blj).
+    // Call() and BeginEvent() already suspend the caller's wait beforehand.
+    if (lua_) lua_->SuspendWait();
     // A jump re-enters execution (estag chains call the same script again
     // after an earlier [return] halted it — see AsbRunner::Jump's cache path).
     halted_ = false;
@@ -695,14 +708,34 @@ bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
         lua.CallEvent(attr("function"), params, false);
     }
     else if (line.command == "jump" || line.command == "call") {
-        const std::string file = attr("file").empty() ? current_file_ : attr("file");
-        const bool ok = line.command == "call" ? Call(file, attr("label")) : Jump(file, attr("label"));
-        if (!ok) Halt();
-        return ok;
-    } else if (line.command == "stop" && line.attrs.empty()) {
-        Halt();
-        lua.NotifyScriptStop();
-        return true;
+        std::string replacement;
+        const int filtered = lua.FilterTag(line.command, line.attrs, &replacement);
+        if (filtered == 1) {
+            // Intercepted by tagFilter (e.g. cond="0"): skip control transfer.
+        } else if (filtered == 2 && !replacement.empty() && replacement != line.command) {
+            lua.DispatchTag(replacement, line.attrs, false);
+        } else {
+            const std::string file = attr("file").empty() ? current_file_ : attr("file");
+            const bool ok = line.command == "call" ? Call(file, attr("label")) : Jump(file, attr("label"));
+            if (!ok) Halt();
+            return ok;
+        }
+    } else if (line.command == "stop") {
+        // Consult the Lua tag filter before halting: frameworks hook
+        // `[stop 0="exskip"]` in `tags.stop` to return 1 (continue) during
+        // normal play and set `flg.exskip = 2` + return 0 (halt) to end a
+        // `goNextSelect` fast-skip (`debugSkip`) cleanly.
+        std::string replacement;
+        const int filtered = lua.FilterTag("stop", line.attrs, &replacement);
+        if (filtered == 1) {
+            // Intercepted: advance past the tag without halting.
+        } else if (filtered == 2 && !replacement.empty() && replacement != "stop") {
+            lua.DispatchTag(replacement, line.attrs, false);
+        } else {
+            Halt();
+            lua.NotifyScriptStop();
+            return true;
+        }
     } else if (line.command == "return") {
         if (!Return()) Halt();
         return true;
@@ -714,7 +747,7 @@ bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
                 return true;
             }
             // condition true: fall through into the branch body
-        } else if (line.command != "stop") {
+        } else {
             lua.DispatchTag(line.command, line.attrs);
         }
     } else if (line.command == std::string(kBranchPrefix) + "goto" ||
@@ -727,7 +760,7 @@ bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
         }
     } else if (line.command == "else") {
         // fall through (reached only when no earlier branch was taken)
-    } else if (line.command != "stop") {
+    } else {
         // Text .iet macro dispatch (KAG semantics — a macro overrides the
         // built-in tag of the same name): a tag matching a label of the
         // current script, or of any script loaded so far (macro.iet & co.

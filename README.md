@@ -56,12 +56,12 @@ GAME_DIR="/path/to/AMAKANO3" ./build_app.sh
 - 首次构建会下载并静态编译 FFmpeg 7.1.1 与引擎核心，耗时数分钟；后续重跑会复用 `stage/` 下的静态库缓存。
 - 附加参数：
   - `./build_app.sh --rebuild-native`：强制重新编译 `artemis_core` 与外壳；
-  - `./build_app.sh --with-tests`：一并运行 38 项合成回归测试、离屏 ANGLE Metal 渲染回归，以及对 `GAME_DIR` 内全部着色器、132 个 E-mote `.psb` 模型和 4K 视频的只读实包审计（也可直接运行带断点续跑的 `./scripts/pipeline.sh`）。
+  - `./build_app.sh --with-tests`：一并运行 39 项合成回归测试、离屏 ANGLE Metal 渲染回归，以及对 `GAME_DIR` 内全部着色器、132 个 E-mote `.psb` 模型和 4K 视频的只读实包审计（也可直接运行带断点续跑的 `./scripts/pipeline.sh`）。
 - `GAME_DIR` 用于从 `Amakano3.exe` 提取高清应用图标，以及在存在 `全CG存档/amakano3/saveg.dat` 时按白名单仅打包 `saveg.dat` 供菜单一键解锁全 CG。不传 `GAME_DIR` 也能完成编译（使用内置生成的替用图标），首次打开应用时会弹出文件夹选择框。
 
 ## 运行
 
-- 首次启动若未在默认路径（`~/Projects/AMAKANO3`）找到游戏，会弹出中文面板让您选择含 `Amakano3.pfs` 的游戏目录，之后自动记住位置。
+- 首次启动若未在默认路径（`~/Projects/Gal/Amakano3/game`）找到游戏，会弹出中文面板让您选择含 `Amakano3.pfs` 的游戏目录，之后自动记住位置。
 - 存档、设置、自动备份与日志：`~/Library/Application Support/Amakano3/`（`SaveData/`、`Backups/`、`Logs/engine.log`）。
 - 高刷新率屏幕（如 120 Hz ProMotion）默认锁稳 60 FPS，60 Hz 屏幕走硬件垂直同步。
 - 菜单栏（简体中文）：
@@ -74,12 +74,13 @@ GAME_DIR="/path/to/AMAKANO3" ./build_app.sh
 
 本仓库首个提交完整导入 `SIRENA-Core/artemis-compat` 的 `f5b0c73` 核心源码（不含上游截图目录与 CI 配置）。后续提交是本移植的全部改动：
 
-- 新增 `host/`：macOS 原生 AppKit + ANGLE Metal 宿主 `AmakanoApp.mm` 与离屏实包审计器 `audit_amakano3_assets.cpp`
-- 新增 `build_app.sh` 与 `scripts/`：ANGLE 提取、FFmpeg 7.1.1 源码校验静态构建、断点续跑流水线与自包含打包验签脚本
+- 新增 `host/`：macOS 原生 AppKit + ANGLE Metal 宿主 `AmakanoApp.mm` 与离屏实包审计器 `audit_amakano3_assets.cpp`（含 `AMAKANO3_QA_OFFSCREEN=1` 离屏 Metal Pbuffer 隔离测试模式、实包审计突变自测、失焦/切后台帧循环与音频挂起、模态弹窗脚本时钟暂停、游戏内全屏/最小化双向同步、`SIGTERM`/`⌘Q` 自动刷盘、姓名弹窗半角宽度 UTF-8 安全截断）
+- 新增 `build_app.sh` 与 `scripts/`：ANGLE 提取、FFmpeg 7.1.1 源码校验静态构建、源码树 SHA 新鲜度校验、断点续跑流水线与自包含打包验签脚本
 - 修改与扩展 `engine/`：
   - 新增 `xp3_reader.{h,cpp}` 只读挂载汉化 `.xp3` 覆盖层，并将 `.pfs` 分卷扫描上限扩展至 `.000`–`.999`
-  - 将 Metal 纹理与 4K E-mote 图集上限放宽至 `16384`（`512 MiB` 图集缓存），合成器切换 `highp float` 消除 4K 图集描边偏移
-  - 扩展 `hlsl_glsl.cpp` 与 `layer_shader.cpp` 支持 PC 版 D3D9 FX `technique` 剥离与标量赋向量（`vec4 x = 0.0`）改写
+  - 将 Metal 纹理与 4K E-mote 图集上限放宽至 `16384`（`512 MiB` 图集缓存），合成器切换 `highp float`；1080p 轻量渲染档位仅缩放渲染 FBO，保持逻辑舞台恒为 3840×2160 避免 4K 按钮裁出屏外
+  - 扩展 `hlsl_glsl.cpp` 与 `layer_shader.cpp` 支持 PC 版 D3D9 FX `technique` 剥离与标量赋 `vec2/vec3/vec4` 改写
+  - 新增 `[file command="delete"]`（仅限 `SaveData` 沙箱内删除，根治中断存档 `save9999.dat` 自动读档循环）、Theora 0 字节重复帧空包容错与双解码器 `_m.ogv` 灰度遮罩合成、RFT3 外字点阵字体支持、`AsbRunner::Jump/JumpTo` 等待态清理、`com="mark"` / `clickablethreshold` 透明像素命中校验、以及原子写盘与 CoreAudio 唤醒重建
   - 对齐原版 Artemis 未赋值持久化变量返回值（`g.*` / `st.*` / `f.*` 默认 `"0"`），修复启动期隐藏弹窗锁死 `MANUAL` 与正篇点击的问题，并新增白名单全 CG 导入接口 `ImportUnlockGallery`
 
 查看全部改动：`git diff $(git rev-list --max-parents=0 HEAD) HEAD`

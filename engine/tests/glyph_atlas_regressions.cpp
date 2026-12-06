@@ -120,6 +120,95 @@ int main() {
     Check(atlas.Misses() == m0 + 6, "post-invalidate lookup is a miss");
     Check(!atlas.WasReset(), "manual invalidate is not an eviction");
 
+    // ---- shadow + shadow_color expand cell by +shadow and composite at (+shadow, +shadow) ----
+    {
+        artc::GlyphAtlas shadow_atlas;
+        artc::GlyphAtlas::Key base_key;
+        base_key.glyph = glyph_a;
+        base_key.scale = s32;
+        base_key.outline = 0;
+        base_key.color = 0xffffff;
+        base_key.outline_color = 0;
+        base_key.shadow = 0;
+        base_key.shadow_color = 0;
+
+        artc::GlyphAtlas::Key shadow_key = base_key;
+        shadow_key.shadow = 2;
+        shadow_key.shadow_color = 0x112233;
+
+        const artc::GlyphAtlas::Entry *plain = shadow_atlas.Lookup(&info, base_key);
+        const artc::GlyphAtlas::Entry *shadowed = shadow_atlas.Lookup(&info, shadow_key);
+        Check(plain != nullptr && shadowed != nullptr, "plain and shadowed glyph lookups succeed");
+        if (plain && shadowed) {
+            Check(shadowed != plain, "shadow=2 caches separately from shadow=0");
+            Check(shadow_atlas.Lookup(&info, shadow_key) == shadowed,
+                  "repeat shadow lookup hits cached cell");
+            artc::GlyphAtlas::Key alt_color_key = shadow_key;
+            alt_color_key.shadow_color = 0x445566;
+            Check(shadow_atlas.Lookup(&info, alt_color_key) != shadowed,
+                  "distinct shadow_color caches separately");
+            Check(shadowed->w == plain->w + 2 && shadowed->h == plain->h + 2,
+                  "shadow=2 expands glyph cell dimensions by +2");
+
+            const auto &spage = shadow_atlas.Pages()[shadowed->page];
+            const int spx = static_cast<int>(shadowed->u0 * artc::GlyphAtlas::Page::kWidth + 0.5f);
+            const int spy = static_cast<int>(shadowed->v0 * artc::GlyphAtlas::Page::kHeight + 0.5f);
+            const auto spixel = [&](int cx, int cy, int ch) -> uint8_t {
+                const size_t off =
+                    (static_cast<size_t>(spy + cy) * artc::GlyphAtlas::Page::kWidth + (spx + cx)) * 4;
+                return spage.pixels[off + ch];
+            };
+            const int mid_x = plain->w / 2;
+            const int mid_y = plain->h / 2;
+            Check(spixel(mid_x, mid_y, 0) == 0xff &&
+                  spixel(mid_x, mid_y, 1) == 0xff &&
+                  spixel(mid_x, mid_y, 2) == 0xff &&
+                  spixel(mid_x, mid_y, 3) > 250,
+                  "shadowed glyph preserves main fill pixels");
+            Check(spixel(plain->w, plain->h, 3) > 0 &&
+                  spixel(plain->w, plain->h, 0) == 0x11 &&
+                  spixel(plain->w, plain->h, 1) == 0x22 &&
+                  spixel(plain->w, plain->h, 2) == 0x33,
+                  "shadowed glyph writes shadow_color at (+shadow, +shadow) bottom-right offset");
+        }
+
+        const std::vector<uint8_t> bmp(16, 255);
+        artc::GlyphAtlas::Key bmp_plain_key;
+        bmp_plain_key.glyph = 9001;
+        bmp_plain_key.scale = 4.0f;
+        bmp_plain_key.color = 0xffffff;
+        bmp_plain_key.face_id = 1;
+        artc::GlyphAtlas::Key bmp_shadow_key = bmp_plain_key;
+        bmp_shadow_key.shadow = 2;
+        bmp_shadow_key.shadow_color = 0x112233;
+
+        const artc::GlyphAtlas::Entry *bp =
+            shadow_atlas.LookupBitmap(bmp_plain_key, bmp.data(), 4, 4, 0, 0, false);
+        const artc::GlyphAtlas::Entry *bs =
+            shadow_atlas.LookupBitmap(bmp_shadow_key, bmp.data(), 4, 4, 0, 0, false);
+        Check(bp != nullptr && bs != nullptr && bs != bp,
+              "bitmap shadow=2 caches separately from shadow=0");
+        if (bp && bs) {
+            Check(bp->w == 4 && bp->h == 4 && bs->w == 6 && bs->h == 6,
+                  "bitmap shadow=2 expands 4x4 cell to 6x6");
+            const auto &bpage = shadow_atlas.Pages()[bs->page];
+            const int bpx = static_cast<int>(bs->u0 * artc::GlyphAtlas::Page::kWidth + 0.5f);
+            const int bpy = static_cast<int>(bs->v0 * artc::GlyphAtlas::Page::kHeight + 0.5f);
+            const auto bpixel = [&](int cx, int cy, int ch) -> uint8_t {
+                const size_t off =
+                    (static_cast<size_t>(bpy + cy) * artc::GlyphAtlas::Page::kWidth + (bpx + cx)) * 4;
+                return bpage.pixels[off + ch];
+            };
+            Check(bpixel(2, 2, 0) == 0xff && bpixel(2, 2, 1) == 0xff &&
+                  bpixel(2, 2, 2) == 0xff && bpixel(2, 2, 3) == 255,
+                  "bitmap main fill stays opaque above overlapping shadow");
+            Check(bpixel(5, 5, 0) == 0x11 && bpixel(5, 5, 1) == 0x22 &&
+                  bpixel(5, 5, 2) == 0x33 && bpixel(5, 5, 3) == 255 &&
+                  bpixel(5, 0, 3) == 0 && bpixel(0, 5, 3) == 0,
+                  "bitmap shadow writes shadow_color only at (+shadow, +shadow) offset");
+        }
+    }
+
     if (g_failures == 0) std::cout << "glyph_atlas_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;
 }
