@@ -160,8 +160,14 @@ codesign --verify --deep --strict --verbose=2 "$BUNDLE"
 
 mkdir -p "$APP_OUT_DIR"
 if [[ -e "$APP_BUNDLE" ]]; then
-  TRASH_TARGET="$HOME/.Trash/${APP_NAME}-$(date +%Y%m%d-%H%M%S).app"
-  echo "[Stage 4] Moving previous bundle to Trash for rollback safety: $TRASH_TARGET"
+  mkdir -p "$HOME/.Trash"
+  TS="$(date +%Y%m%d-%H%M%S)"
+  TRASH_TARGET="$HOME/.Trash/${APP_NAME}-${TS}.app.old"
+  while [[ -e "$TRASH_TARGET" ]]; do
+    TS="${TS}_1"
+    TRASH_TARGET="$HOME/.Trash/${APP_NAME}-${TS}.app.old"
+  done
+  echo "[Stage 4] Moving previous bundle to Trash (rename back to .app to roll back): $TRASH_TARGET"
   mv "$APP_BUNDLE" "$TRASH_TARGET"
 fi
 
