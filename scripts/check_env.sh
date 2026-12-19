@@ -3,7 +3,7 @@
 set -euo pipefail
 
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
-DEFAULT_GAME_DIR="$HOME/Projects/Gal/Amakano3/game"
+DEFAULT_GAME_DIR="$HOME/Projects/Gal/《甜蜜女友》/Amakano3/game"
 GAME_DIR="${GAME_DIR:-}"
 if [[ -z "$GAME_DIR" && -d "$DEFAULT_GAME_DIR" ]]; then
   GAME_DIR="$DEFAULT_GAME_DIR"

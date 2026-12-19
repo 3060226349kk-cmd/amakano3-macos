@@ -104,7 +104,7 @@ bool EnvTruthy(const char *name) {
 
 std::string DefaultGameDirectory() {
     if (const char *home = std::getenv("HOME"); home && home[0]) {
-        return std::string(home) + "/Projects/Gal/Amakano3/game";
+        return std::string(home) + "/Projects/Gal/《甜蜜女友》/Amakano3/game";
     }
     return {};
 }

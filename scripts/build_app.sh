@@ -8,7 +8,7 @@ ENG="$PROJ/engine"
 FFMPEG_DIR="$PROJ/stage/ffmpeg"
 ANGLE_DIR="$PROJ/stage/angle"
 GLES_BUILD="$PROJ/stage/build-gles"
-DEFAULT_GAME_DIR="$HOME/Projects/Gal/Amakano3/game"
+DEFAULT_GAME_DIR="$HOME/Projects/Gal/《甜蜜女友》/Amakano3/game"
 GAME_DIR="${GAME_DIR:-}"
 if [[ -z "$GAME_DIR" && -d "$DEFAULT_GAME_DIR" ]]; then
   GAME_DIR="$DEFAULT_GAME_DIR"
@@ -103,7 +103,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 	<key>CFBundleVersion</key>
 	<string>102</string>
 	<key>LSApplicationCategoryType</key>
-	<string>public.app-category.adventure-games</string>
+	<string>public.app-category.games</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -174,8 +174,13 @@ fi
 mv "$BUNDLE" "$APP_BUNDLE"
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 shasum -a 256 "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" > "$PROJ/state/build_sha256.txt"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-  -f "$APP_BUNDLE" >/dev/null 2>&1 || true
+REPAIR_GAMES_SCRIPT="$HOME/Projects/Gal/_shared/repair-games-category.sh"
+if [[ -x "$REPAIR_GAMES_SCRIPT" && ( "$APP_BUNDLE" == "$HOME/Applications/"* || "$APP_BUNDLE" == "/Applications/"* ) ]]; then
+  "$REPAIR_GAMES_SCRIPT" --post-install --app "$APP_BUNDLE"
+else
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+    -f "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
 
 printf '%s\n' "$BUILT_UTC" > "$STAMP"
 echo "[Stage 4] Built and signed $APP_BUNDLE successfully."

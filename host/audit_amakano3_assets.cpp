@@ -353,7 +353,7 @@ int main(int argc, char **argv) {
 
     const char *home_env = std::getenv("HOME");
     const std::string default_dir =
-        (home_env && home_env[0]) ? (std::string(home_env) + "/Projects/Gal/Amakano3/game") : std::string();
+        (home_env && home_env[0]) ? (std::string(home_env) + "/Projects/Gal/《甜蜜女友》/Amakano3/game") : std::string();
     const std::string game_dir = !cli_game_dir.empty() ? cli_game_dir : default_dir;
     if (mutation_mode.empty()) {
         Require(!game_dir.empty(), "Usage: audit_amakano3_assets [--mutation-check[=kind]] <game_dir>");
